@@ -1,0 +1,11 @@
+out/
+build/
+*.zip
+*.sha256
+*.img
+*.ko
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+/tmp/

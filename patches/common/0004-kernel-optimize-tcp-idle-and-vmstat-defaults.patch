@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sat, 26 Dec 2026 10:29:58 +0000
+Subject: [PATCH] kernel: optimize default TCP idle cwnd and vmstat interval
+
+- Disable TCP slow-start after idle by default
+  (net.ipv4.tcp_slow_start_after_idle = 0).
+- Raise default vm.stat_interval from 1s (HZ) to 5s (5 * HZ).
+- Preserve Stock net.ipv4.sysctl_tcp_ecn = 2.
+---
+ mm/vmstat.c         | 2 +-
+ net/ipv4/tcp_ipv4.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mm/vmstat.c b/mm/vmstat.c
+index 691b7aae1..ba2ba2f2a 100644
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -1864,7 +1864,7 @@ static const struct seq_operations vmstat_op = {
+ 
+ #ifdef CONFIG_SMP
+ static DEFINE_PER_CPU(struct delayed_work, vmstat_work);
+-int sysctl_stat_interval __read_mostly = HZ;
++int sysctl_stat_interval __read_mostly = 5 * HZ;
+ 
+ #ifdef CONFIG_PROC_FS
+ static void refresh_vm_stats(struct work_struct *work)
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+index 2631d0bf9..98ea40059 100644
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -3336,7 +3336,7 @@ static int __net_init tcp_sk_init(struct net *net)
+ 	net->ipv4.sysctl_tcp_timestamps = 1;
+ 	net->ipv4.sysctl_tcp_early_retrans = 3;
+ 	net->ipv4.sysctl_tcp_recovery = TCP_RACK_LOSS_DETECTION;
+-	net->ipv4.sysctl_tcp_slow_start_after_idle = 1; /* By default, RFC2861 behavior.  */
++	net->ipv4.sysctl_tcp_slow_start_after_idle = 0;
+ 	net->ipv4.sysctl_tcp_retrans_collapse = 1;
+ 	net->ipv4.sysctl_tcp_max_reordering = 300;
+ 	net->ipv4.sysctl_tcp_dsack = 1;

@@ -1,0 +1,126 @@
+From 19003659b68fa5efd53a422cd4ff5bbf8e766538 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sun, 27 Dec 2026 04:40:23 +0000
+Subject: [PATCH] mm: sched: disable watermark boost and export idle completion
+
+- Set watermark_boost_factor default from 15000 to 0 to reduce premature
+  reclaim churn during allocation bursts.
+- Add and export wait_for_completion_idle_timeout() so exynos-drm.ko can
+  sleep in TASK_IDLE without inflating loadavg.
+- List the 5 KMI symbols needed by external modules in
+  android/abi_gki_aarch64_pixel so TRIM_NONLISTED_KMI preserves them:
+  wait_for_completion_idle_timeout (exynos-drm.ko) plus finish_swait,
+  prepare_to_swait_exclusive, sched_set_fifo_low, and swake_up_one for
+  patches/pixel/0006 (Pack 2C-Full Emerald Hill HW ZRAM).
+- Intentionally keep fs/f2fs/dir.c unchanged because CONFIG_VMAP_STACK=y
+  forbids passing stack buffers to fname_decrypt() / sg_init_one().
+---
+ android/abi_gki_aarch64_pixel |  5 +++++
+ include/linux/completion.h    |  2 ++
+ kernel/sched/completion.c     | 19 +++++++++++++++++++
+ mm/page_alloc.c               |  2 +-
+ 4 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/android/abi_gki_aarch64_pixel b/android/abi_gki_aarch64_pixel
+index 5868844..096158f 100644
+--- a/android/abi_gki_aarch64_pixel
++++ b/android/abi_gki_aarch64_pixel
+@@ -912,6 +912,7 @@
+   find_task_by_vpid
+   find_vma_intersection
+   find_vpid
++  finish_swait
+   finish_wait
+   firmware_request_nowarn
+   flush_dcache_page
+@@ -1764,6 +1765,7 @@
+   pps_unregister_source
+   preempt_schedule
+   preempt_schedule_notrace
++  prepare_to_swait_exclusive
+   prepare_to_wait
+   prepare_to_wait_event
+   print_hex_dump
+@@ -1981,6 +1983,7 @@
+   sbitmap_weight
+   sched_clock
+   sched_feat_keys
++  sched_set_fifo_low
+   sched_setattr_nocheck
+   sched_set_fifo
+   sched_set_normal
+@@ -2270,6 +2273,7 @@
+   __sw_hweight32
+   __sw_hweight64
+   __sw_hweight8
++  swake_up_one
+   sync_blockdev
+   sync_file_create
+   sync_file_get_fence
+@@ -2884,6 +2888,7 @@
+   vzalloc
+   vzalloc_node
+   wait_for_completion
++  wait_for_completion_idle_timeout
+   wait_for_completion_interruptible
+   wait_for_completion_interruptible_timeout
+   wait_for_completion_killable
+diff --git a/include/linux/completion.h b/include/linux/completion.h
+index 62b32b1..2180e9f 100644
+--- a/include/linux/completion.h
++++ b/include/linux/completion.h
+@@ -106,6 +106,8 @@ extern int wait_for_completion_killable(struct completion *x);
+ extern int wait_for_completion_state(struct completion *x, unsigned int state);
+ extern unsigned long wait_for_completion_timeout(struct completion *x,
+ 						   unsigned long timeout);
++extern unsigned long wait_for_completion_idle_timeout(struct completion *x,
++							unsigned long timeout);
+ extern unsigned long wait_for_completion_io_timeout(struct completion *x,
+ 						    unsigned long timeout);
+ extern long wait_for_completion_interruptible_timeout(
+diff --git a/kernel/sched/completion.c b/kernel/sched/completion.c
+index d57a5c1..53fe870 100644
+--- a/kernel/sched/completion.c
++++ b/kernel/sched/completion.c
+@@ -158,6 +158,25 @@ wait_for_completion_timeout(struct completion *x, unsigned long timeout)
+ }
+ EXPORT_SYMBOL(wait_for_completion_timeout);
+ 
++/**
++ * wait_for_completion_idle_timeout: - waits for completion of a task (w/timeout)
++ * @x:  holds the state of this particular completion
++ * @timeout:  timeout value in jiffies
++ *
++ * This waits for either a completion of a specific task to be signaled or for a
++ * specified timeout to expire. The timeout is in jiffies. It sleeps in
++ * TASK_IDLE so waits invariant with respect to CPU load do not inflate loadavg.
++ *
++ * Return: 0 if timed out, and positive (at least 1, or number of jiffies left
++ * till timeout) if completed.
++ */
++unsigned long __sched
++wait_for_completion_idle_timeout(struct completion *x, unsigned long timeout)
++{
++	return wait_for_common(x, timeout, TASK_IDLE);
++}
++EXPORT_SYMBOL(wait_for_completion_idle_timeout);
++
+ /**
+  * wait_for_completion_io: - waits for completion of a task
+  * @x:  holds the state of this particular completion
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index e3941f8..d1319a0 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -477,7 +477,7 @@ compound_page_dtor * const compound_page_dtors[NR_COMPOUND_DTORS] = {
+ 
+ int min_free_kbytes = 1024;
+ int user_min_free_kbytes = -1;
+-int watermark_boost_factor __read_mostly = 15000;
++int watermark_boost_factor __read_mostly = 0;
+ int watermark_scale_factor = 10;
+ 
+ static unsigned long nr_kernel_pages __initdata;
+-- 
+2.56.1
+

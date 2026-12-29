@@ -1,0 +1,644 @@
+name: Reusable Pixel Full-Kernel Build & Release
+
+on:
+  workflow_call:
+    inputs:
+      devices:
+        description: "Target device group(s): both, shusky, or caimito"
+        required: false
+        default: both
+        type: string
+      source_mode:
+        description: "Upstream commit resolution mode: latest_tag, pinned, or branch_head"
+        required: false
+        default: latest_tag
+        type: string
+      publish_release:
+        description: "Publish GitHub Release when both devices succeed"
+        required: false
+        default: true
+        type: boolean
+      force_build:
+        description: "Build and publish even if a release already exists for this upstream commit"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Check upstream & release state
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.eval.outputs.should_build }}
+      should_release: ${{ steps.eval.outputs.should_release }}
+      matrix: ${{ steps.eval.outputs.matrix }}
+      branch: ${{ steps.eval.outputs.branch }}
+      android_release_label: ${{ steps.eval.outputs.android_release_label }}
+      kmi_version: ${{ steps.eval.outputs.kmi_version }}
+      upstream_tag: ${{ steps.eval.outputs.upstream_tag }}
+      display_date: ${{ steps.eval.outputs.display_date }}
+      pixel_sha: ${{ steps.eval.outputs.pixel_sha }}
+      common_sha: ${{ steps.eval.outputs.common_sha }}
+      kver: ${{ steps.eval.outputs.kver }}
+      kmajor: ${{ steps.eval.outputs.kmajor }}
+      release_id: ${{ steps.eval.outputs.release_id }}
+      effective_tag: ${{ steps.eval.outputs.effective_tag }}
+      clean_orphan_tag: ${{ steps.eval.outputs.clean_orphan_tag }}
+      is_latest: ${{ steps.eval.outputs.is_latest }}
+    steps:
+      - name: Checkout ArisePixelKernel repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve upstream target and evaluate pending release
+        id: eval
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_NAME: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          DEVICES: ${{ inputs.devices }}
+          SOURCE_MODE: ${{ inputs.source_mode }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          set -euo pipefail
+          source ./upstream.env
+          source ./packaging/tools.env
+
+          if [ "$KSUN_TAG" != "$KSUD_VERSION" ]; then
+            echo "ERROR: KSUN_TAG ($KSUN_TAG) in upstream.env does not match KSUD_VERSION ($KSUD_VERSION) in packaging/tools.env" >&2
+            exit 1
+          fi
+
+          case "$DEVICES" in
+            both|shusky|caimito) ;;
+            *) echo "ERROR: Invalid devices input '$DEVICES'" >&2; exit 1 ;;
+          esac
+
+          TARGET_JSON="$(./scripts/check-upstream.sh --mode "$SOURCE_MODE" --json)"
+          DEFAULT_BRANCH="$(gh api "repos/${REPO_NAME}" --jq '.default_branch')"
+          RELEASES_JSON="$(gh api --paginate "repos/${REPO_NAME}/releases?per_page=100" | jq -s 'add // []')"
+
+          export TARGET_JSON DEFAULT_BRANCH RELEASES_JSON
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          t = json.loads(os.environ["TARGET_JSON"])
+          releases = json.loads(os.environ["RELEASES_JSON"])
+          devices = os.environ["DEVICES"]
+          publish_release = os.environ["PUBLISH_RELEASE"].lower() == "true"
+          force_build = os.environ["FORCE_BUILD"].lower() == "true"
+          ref_name = os.environ["REF_NAME"]
+          default_branch = os.environ["DEFAULT_BRANCH"]
+          run_number = os.environ["RUN_NUMBER"]
+
+          published = [r for r in releases if not r.get("draft", False)]
+          base_tag = t["release_tag"]
+          branch = t["branch"]
+          pixel_sha = t["pixel_sha"]
+
+          tag_pat = re.compile(rf"^{re.escape(base_tag)}(?:-b\d+)?$")
+          matched_tag = None
+          matched_reason = None
+          for r in published:
+              rtag = r.get("tag_name", "")
+              rbody = r.get("body") or ""
+              if tag_pat.match(rtag):
+                  matched_tag = rtag
+                  matched_reason = f"tag exists: {rtag}"
+                  break
+              if f"-{branch}-" in rtag and pixel_sha in rbody:
+                  matched_tag = rtag
+                  matched_reason = f"same pixel_sha in {rtag}"
+                  break
+
+          matrix = ["shusky", "caimito"] if devices == "both" else [devices]
+          should_release = publish_release and devices == "both"
+          is_latest = ref_name == default_branch
+
+          if matched_tag and not force_build and should_release:
+              should_build = False
+              effective_tag = base_tag
+              release_id = t["date_tag"]
+              clean_orphan_tag = False
+              action_note = f"skip ({matched_reason})"
+          elif matched_tag and force_build:
+              should_build = True
+              effective_tag = f"{base_tag}-b{run_number}"
+              release_id = f"{t['date_tag']}-b{run_number}"
+              clean_orphan_tag = False
+              action_note = f"build (forced -> {effective_tag})"
+          else:
+              should_build = True
+              effective_tag = base_tag
+              release_id = t["date_tag"]
+              clean_orphan_tag = not bool(matched_tag)
+              action_note = "build (new release)" if should_release else "build (artifact-only)"
+
+          outputs = {
+              "should_build": "true" if should_build else "false",
+              "should_release": "true" if (should_build and should_release) else "false",
+              "matrix": json.dumps(matrix, separators=(",", ":")),
+              "branch": branch,
+              "android_release_label": t["android_release_label"],
+              "kmi_version": t["kmi_version"],
+              "upstream_tag": t["upstream_tag"],
+              "display_date": t["display_date"],
+              "pixel_sha": pixel_sha,
+              "common_sha": t["common_sha"],
+              "kver": t["kver"],
+              "kmajor": t["kmajor"],
+              "release_id": release_id,
+              "effective_tag": effective_tag,
+              "clean_orphan_tag": "true" if clean_orphan_tag else "false",
+              "is_latest": "true" if is_latest else "false",
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              for k, v in outputs.items():
+                  f.write(f"{k}={v}\n")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              lines = [
+                  "### Upstream Resolution",
+                  "",
+                  "| Field | Value |",
+                  "|---|---|",
+                  f"| Mode | `{t['mode']}` |",
+                  f"| Branch | `{branch}` (default: `{default_branch}`, latest flag: `{is_latest}`) |",
+                  f"| Kernel Version | `{t['kver']}` (`{t['kmi_version']}`) |",
+                  f"| Upstream Tag | `{t['upstream_tag']}` (`{t['display_date']}`) |",
+                  f"| `kernel_pixel_6.1` SHA | `{pixel_sha}` |",
+                  f"| `kernel_common-6.1` SHA | `{t['common_sha']}` |",
+                  f"| Release Tag | `{effective_tag}` |",
+                  f"| Targets | `{', '.join(matrix)}` |",
+                  f"| Action | **{action_note}** |",
+              ]
+              with open(summary, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines) + "\n")
+          print(f"Resolved {effective_tag} -> {action_note}")
+          PY
+
+  build:
+    name: Build (${{ matrix.device }})
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJson(needs.check.outputs.matrix) }}
+    steps:
+      - name: Free runner disk space
+        run: |
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup || true
+          docker system prune -af || true
+          echo "=== Disk after cleanup ==="
+          df -h
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl e2fsprogs flex git jq libssl-dev \
+            libncurses-dev libelf-dev lz4 python3 rsync unzip xz-utils zip
+
+      - name: Checkout ArisePixelKernel repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: arise-src
+
+      - name: Cache packaging tools (AnyKernel3, Magisk, ksud, capntrips arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/pkg_cache
+          key: apk-pkg-cache-${{ runner.os }}-${{ hashFiles('arise-src/packaging/tools.env', 'arise-src/packaging/make-zip.sh') }}
+
+      - name: Sync resolved GrapheneOS kernel_pixel_6.1 and kernel_common-6.1 (shallow)
+        env:
+          PIXEL_SHA: ${{ needs.check.outputs.pixel_sha }}
+          COMMON_SHA: ${{ needs.check.outputs.common_sha }}
+        run: |
+          set -euo pipefail
+          source "$GITHUB_WORKSPACE/arise-src/upstream.env"
+          git config --global user.name "ArisePixelKernel Builder"
+          git config --global user.email "builder@localhost"
+          git config --global color.ui false
+
+          mkdir -p "$HOME/kbuild"
+          git init --object-format=sha1 "$HOME/kbuild"
+          git -C "$HOME/kbuild" remote add origin "$PIXEL_KERNEL_REPO"
+          git -C "$HOME/kbuild" fetch --depth=1 origin "$PIXEL_SHA"
+          git -C "$HOME/kbuild" checkout --detach FETCH_HEAD
+          test "$(git -C "$HOME/kbuild" rev-parse HEAD)" = "$PIXEL_SHA"
+
+          # Override common/ack to the exact commit locked by the resolved pixel commit.
+          rm -rf "$HOME/kbuild/common/ack"
+          git init --object-format=sha1 "$HOME/kbuild/common/ack"
+          git -C "$HOME/kbuild/common/ack" remote add origin "$COMMON_KERNEL_REPO"
+          git -C "$HOME/kbuild/common/ack" fetch --depth=1 origin "$COMMON_SHA"
+          git -C "$HOME/kbuild/common/ack" checkout --detach FETCH_HEAD
+          test "$(git -C "$HOME/kbuild/common/ack" rev-parse HEAD)" = "$COMMON_SHA"
+
+          echo "=== Disk after source sync ==="
+          df -h
+
+      - name: Apply ArisePixelKernel patches and stage KernelSU-Next LKM source
+        run: |
+          set -euo pipefail
+          source "$GITHUB_WORKSPACE/arise-src/upstream.env"
+          "$GITHUB_WORKSPACE/arise-src/scripts/apply-patches.sh" \
+            "$HOME/kbuild/common/ack" \
+            "$GITHUB_WORKSPACE/arise-src/patches/common"
+          "$GITHUB_WORKSPACE/arise-src/scripts/apply-patches.sh" \
+            --allow-empty \
+            "$HOME/kbuild" \
+            "$GITHUB_WORKSPACE/arise-src/patches/pixel"
+
+          # Stage pinned KernelSU-Next as an isolated out-of-tree Kleaf kernel_module
+          KSU_DIR="$HOME/kbuild/private/arise-modules/kernelsu"
+          rm -rf /tmp/ksun "$KSU_DIR"
+          git clone --filter=blob:none --no-checkout "$KSUN_REPO" /tmp/ksun
+          git -C /tmp/ksun checkout --detach "$KSUN_SHA"
+          test "$(git -C /tmp/ksun rev-parse HEAD)" = "$KSUN_SHA"
+          KSU_COUNT="$(git -C /tmp/ksun rev-list --count HEAD)"
+          KSU_VERSION="$((30000 + KSU_COUNT))"
+          echo "Staged KernelSU-Next ${KSUN_TAG} (${KSUN_SHA:0:10}), KSU_VERSION=${KSU_VERSION}"
+          mkdir -p "$KSU_DIR"
+          cp -aL /tmp/ksun/kernel/. "$KSU_DIR/"
+          rm -rf /tmp/ksun \
+            "$KSU_DIR/susfs" \
+            "$KSU_DIR/tools" \
+            "$KSU_DIR/Makefile" \
+            "$KSU_DIR/setup.sh" \
+            "$KSU_DIR/build-all.sh" \
+            "$KSU_DIR/build-all-x64.sh" \
+            "$KSU_DIR/.gitignore" \
+            "$KSU_DIR/.clang-format" \
+            "$KSU_DIR/.clangd.example"
+          test -f "$KSU_DIR/include/uapi/app_profile.h"
+          REMAINING_LINKS="$(find "$KSU_DIR" -type l)"
+          if [ -n "$REMAINING_LINKS" ]; then
+            echo "ERROR: Unexpected symlink(s) left in $KSU_DIR:" >&2
+            echo "$REMAINING_LINKS" >&2
+            exit 1
+          fi
+
+          # Disable outer git-repo detection and inject exact tag/version fallbacks
+          KBUILD_FILE="$KSU_DIR/Kbuild"
+          grep -q '^GIT_ROOT := ' "$KBUILD_FILE"
+          sed -i 's/^GIT_ROOT := .*/GIT_ROOT :=/' "$KBUILD_FILE"
+          grep -q '^GIT_ROOT :=$' "$KBUILD_FILE"
+          grep -q '^KSU_VERSION_FALLBACK := 1$' "$KBUILD_FILE"
+          grep -q '^KSU_VERSION_TAG_FALLBACK := v0\.0\.1$' "$KBUILD_FILE"
+          sed -i "s/^KSU_VERSION_FALLBACK := 1$/KSU_VERSION_FALLBACK := ${KSU_VERSION}/" "$KBUILD_FILE"
+          sed -i "s/^KSU_VERSION_TAG_FALLBACK := v0\.0\.1$/KSU_VERSION_TAG_FALLBACK := ${KSUN_TAG}/" "$KBUILD_FILE"
+          grep -q "^KSU_VERSION_FALLBACK := ${KSU_VERSION}$" "$KBUILD_FILE"
+          grep -q "^KSU_VERSION_TAG_FALLBACK := ${KSUN_TAG}$" "$KBUILD_FILE"
+
+          # Generate out-of-tree Makefile (python3 ensures guaranteed literal TABs)
+          python3 - "$KSU_DIR/Makefile" <<'PY'
+          import sys
+          content = (
+              "# SPDX-License-Identifier: GPL-2.0-only\n"
+              "KERNEL_SRC ?= /lib/modules/$(shell uname -r)/build\n"
+              "M ?= $(shell pwd)\n"
+              "KSU_SRC := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))\n"
+              "\n"
+              "KBUILD_OPTIONS += CONFIG_KSU=m KBUILD_MODPOST_WARN=1 srcroot=$(KSU_SRC)\n"
+              "\n"
+              "modules:\n"
+              "\tmkdir -p \"$(O)/security/selinux\"\n"
+              "\ttest -x \"$(O)/scripts/selinux/genheaders/genheaders\"\n"
+              "\t\"$(O)/scripts/selinux/genheaders/genheaders\" \"$(O)/security/selinux/flask.h\" \"$(O)/security/selinux/av_permissions.h\"\n"
+              "\t$(MAKE) -C $(KERNEL_SRC) M=$(M) $(KBUILD_OPTIONS) modules\n"
+              "\n"
+              "modules_install clean compile_commands.json:\n"
+              "\t$(MAKE) -C $(KERNEL_SRC) M=$(M) $(KBUILD_OPTIONS) $(@)\n"
+          )
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              f.write(content)
+          PY
+
+          cat > "$KSU_DIR/BUILD.bazel" <<'EOF'
+          # SPDX-License-Identifier: GPL-2.0-only
+
+          load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+
+          kernel_module(
+              name = "kernelsu",
+              srcs = glob([
+                  "**/*.c",
+                  "**/*.h",
+              ]) + [
+                  "Kbuild",
+              ],
+              outs = [
+                  "kernelsu.ko",
+              ],
+              kernel_build = "//common:kernel_aarch64",
+          )
+          EOF
+
+          # Exclude out-of-tree staging directory from outer git status (prevents -dirty)
+          EXCLUDE_FILE="$HOME/kbuild/.git/info/exclude"
+          mkdir -p "$(dirname "$EXCLUDE_FILE")"
+          grep -qxF '/private/arise-modules/' "$EXCLUDE_FILE" 2>/dev/null || echo '/private/arise-modules/' >> "$EXCLUDE_FILE"
+
+      - name: Build full Pixel kernel with Kleaf (--lto=thin --disable_slab_canary)
+        env:
+          DEVICE: ${{ matrix.device }}
+          KVER: ${{ needs.check.outputs.kver }}
+          BRANCH: ${{ needs.check.outputs.branch }}
+          RELEASE_ID: ${{ needs.check.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          cd "$HOME/kbuild"
+          START_TS="$(date +%s)"
+          rm -f /tmp/kleaf.log
+          report_kleaf_errors() {
+            local rc=$?
+            if [ -f /tmp/kleaf.log ]; then
+              local matches
+              matches="$(grep -E 'ERROR:|error:|fatal error:|undefined!|missing from the ksymtab' /tmp/kleaf.log | tail -n 20 || true)"
+              if [ -z "$matches" ]; then
+                matches="$(tail -n 20 /tmp/kleaf.log || true)"
+              fi
+              while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                line="${line//$'\r'/}"
+                line="${line//%/%25}"
+                echo "::error::${line}"
+              done <<< "$matches"
+            fi
+            exit "$rc"
+          }
+          trap report_kleaf_errors ERR
+          KLEAF_REPO_MANIFEST=aosp_manifest.xml tools/bazel run \
+            --config=stamp \
+            --config=fast \
+            --config="${DEVICE}" \
+            --lto=thin \
+            --disable_slab_canary \
+            --nokmi_symbol_list_strict_mode \
+            --nokmi_symbol_list_violations_check \
+            "//private/devices/google/${DEVICE}:${DEVICE}/dist" 2>&1 | tee -a /tmp/kleaf.log
+          KLEAF_REPO_MANIFEST=aosp_manifest.xml tools/bazel build \
+            --config=stamp \
+            --config=fast \
+            --config="${DEVICE}" \
+            --lto=thin \
+            --disable_slab_canary \
+            --nokmi_symbol_list_strict_mode \
+            --nokmi_symbol_list_violations_check \
+            "//private/arise-modules/kernelsu:kernelsu" 2>&1 | tee -a /tmp/kleaf.log
+          trap - ERR
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          KSU_KO_SRC="bazel-bin/private/arise-modules/kernelsu/kernelsu/kernelsu.ko"
+          test -s "$KSU_KO_SRC"
+          KSU_KO_DST="$GITHUB_WORKSPACE/out/kernelsu-${DEVICE}-${BRANCH}-${KVER}-${RELEASE_ID}.ko"
+          cp -L "$KSU_KO_SRC" "$KSU_KO_DST"
+          (cd "$GITHUB_WORKSPACE/out" && sha256sum "$(basename "$KSU_KO_DST")" > "$(basename "$KSU_KO_DST").sha256" && sha256sum -c "$(basename "$KSU_KO_DST").sha256")
+          test -s "out/${DEVICE}/dist/vendor_dlkm.flatten.img"
+          test -s "out/${DEVICE}/dist/system_dlkm.flatten.ext4.img"
+          END_TS="$(date +%s)"
+          ELAPSED="$((END_TS - START_TS))"
+          {
+            echo "### Full Kernel Build Summary (\`${DEVICE}\`, \`${BRANCH}-${RELEASE_ID}\`)"
+            echo "- Kernel version: \`${KVER}\`"
+            echo "- Build duration: \`${ELAPSED}s\` (\`$((ELAPSED / 60))m $((ELAPSED % 60))s\`)"
+            echo ""
+            echo "#### Output image & standalone LKM sizes"
+            echo '```'
+            ls -lh "out/${DEVICE}/dist/"{Image.lz4,dtbo.img,vendor_kernel_boot.img,vendor_dlkm.img,vendor_dlkm.flatten.img,system_dlkm.img,system_dlkm.flatten.ext4.img} "$KSU_KO_DST"
+            echo '```'
+            echo ""
+            echo "#### Disk usage after build"
+            echo '```'
+            df -h
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package arm64 AnyKernel3 ZIP (5 kernel partitions + auto init_boot KSU LKM)
+        env:
+          DEVICE: ${{ matrix.device }}
+          KVER: ${{ needs.check.outputs.kver }}
+          KMI_VERSION: ${{ needs.check.outputs.kmi_version }}
+          BRANCH: ${{ needs.check.outputs.branch }}
+          RELEASE_ID: ${{ needs.check.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/arise-src/packaging/make-zip.sh" \
+            --device "$DEVICE" \
+            --branch "$BRANCH" \
+            --kver "$KVER" \
+            --kmi "$KMI_VERSION" \
+            --release-id "$RELEASE_ID" \
+            --dist-dir "$HOME/kbuild/out/${DEVICE}/dist" \
+            --vendor-dlkm "$HOME/kbuild/out/${DEVICE}/dist/vendor_dlkm.flatten.img" \
+            --system-dlkm "$HOME/kbuild/out/${DEVICE}/dist/system_dlkm.flatten.ext4.img" \
+            --out-dir "$GITHUB_WORKSPACE/out" \
+            --cache-dir /tmp/pkg_cache \
+            --ksu-ko "$GITHUB_WORKSPACE/out/kernelsu-${DEVICE}-${BRANCH}-${KVER}-${RELEASE_ID}.ko"
+
+      - name: Verify full-kernel outputs, flattened DLKMs, kernelsu.ko, and AK3 ZIP
+        env:
+          DEVICE: ${{ matrix.device }}
+          KVER: ${{ needs.check.outputs.kver }}
+          KMI_VERSION: ${{ needs.check.outputs.kmi_version }}
+          BRANCH: ${{ needs.check.outputs.branch }}
+          RELEASE_ID: ${{ needs.check.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          source "$GITHUB_WORKSPACE/arise-src/packaging/tools.env"
+          unzip -p "/tmp/pkg_cache/Magisk-${MAGISK_VERSION}.apk" "lib/x86_64/libmagiskboot.so" > /tmp/magiskboot-x86_64
+          chmod +x /tmp/magiskboot-x86_64
+          KSUD_X64="/tmp/pkg_cache/ksud-x86_64-unknown-linux-musl-${KSUD_VERSION}"
+          if [ ! -f "$KSUD_X64" ] || [ "$(sha256sum "$KSUD_X64" | awk '{print $1}')" != "$KSUD_X64_SHA256" ]; then
+            curl -fsSL -o "$KSUD_X64" "$KSUD_X64_URL"
+          fi
+          echo "${KSUD_X64_SHA256}  ${KSUD_X64}" | sha256sum -c -
+          chmod +x "$KSUD_X64"
+
+          ZIP_NAME="arise-pixel-kernel-${DEVICE}-${BRANCH}-${KVER}-${RELEASE_ID}.zip"
+          KSU_NAME="kernelsu-${DEVICE}-${BRANCH}-${KVER}-${RELEASE_ID}.ko"
+          python3 "$GITHUB_WORKSPACE/arise-src/scripts/verify-full-kernel.py" \
+            --device "$DEVICE" \
+            --expected-kver "$KVER" \
+            --kmi "$KMI_VERSION" \
+            --kernel-tree "$HOME/kbuild" \
+            --dist-dir "$HOME/kbuild/out/${DEVICE}/dist" \
+            --zip "$GITHUB_WORKSPACE/out/${ZIP_NAME}" \
+            --ksu-ko "$GITHUB_WORKSPACE/out/${KSU_NAME}" \
+            --magiskboot /tmp/magiskboot-x86_64 \
+            --ksud "$KSUD_X64"
+
+          REL_PATH="$HOME/kbuild/bazel-bin/private/devices/google/${DEVICE}/${DEVICE}/kernel/kernel.release"
+          KREL="$(cat "$REL_PATH")"
+          export KREL ZIP_NAME KSU_NAME
+          python3 - <<'PY'
+          import json, os
+
+          out_dir = os.path.join(os.environ["GITHUB_WORKSPACE"], "out")
+          zip_name = os.environ["ZIP_NAME"]
+          ksu_name = os.environ["KSU_NAME"]
+          with open(os.path.join(out_dir, zip_name + ".sha256"), encoding="utf-8") as f:
+              zip_sha = f.read().split()[0]
+          with open(os.path.join(out_dir, ksu_name + ".sha256"), encoding="utf-8") as f:
+              ksu_sha = f.read().split()[0]
+          meta = {
+              "device": os.environ["DEVICE"],
+              "krel": os.environ["KREL"].strip(),
+              "zip_name": zip_name,
+              "zip_sha256": zip_sha,
+              "ksu_ko_name": ksu_name,
+              "ksu_ko_sha256": ksu_sha,
+          }
+          with open(os.path.join(out_dir, f"meta-{meta['device']}.json"), "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          PY
+
+      - name: Upload flashable ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arise-pixel-kernel-${{ matrix.device }}-${{ needs.check.outputs.release_id }}
+          path: out/arise-pixel-kernel-${{ matrix.device }}-*-${{ needs.check.outputs.release_id }}.zip*
+          retention-days: 14
+
+      - name: Upload standalone KernelSU-Next LKM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernelsu-next-lkm-${{ matrix.device }}-${{ needs.check.outputs.release_id }}
+          path: out/kernelsu-${{ matrix.device }}-*-${{ needs.check.outputs.release_id }}.ko*
+          retention-days: 14
+
+      - name: Upload build metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-meta-${{ matrix.device }}
+          path: out/meta-${{ matrix.device }}.json
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [check, build]
+    if: needs.check.outputs.should_build == 'true' && needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download verified ZIP artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: arise-pixel-kernel-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: Download build metadata
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-meta-*
+          merge-multiple: true
+          path: dist-meta
+
+      - name: Verify checksums and publish Release (2 ZIPs + 2 .sha256)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_NAME: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          BRANCH: ${{ needs.check.outputs.branch }}
+          ANDROID_RELEASE_LABEL: ${{ needs.check.outputs.android_release_label }}
+          KVER: ${{ needs.check.outputs.kver }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
+          DISPLAY_DATE: ${{ needs.check.outputs.display_date }}
+          PIXEL_SHA: ${{ needs.check.outputs.pixel_sha }}
+          COMMON_SHA: ${{ needs.check.outputs.common_sha }}
+          EFFECTIVE_TAG: ${{ needs.check.outputs.effective_tag }}
+          CLEAN_ORPHAN_TAG: ${{ needs.check.outputs.clean_orphan_tag }}
+          IS_LATEST: ${{ needs.check.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          with open("dist-meta/meta-shusky.json", encoding="utf-8") as f:
+              shusky = json.load(f)
+          with open("dist-meta/meta-caimito.json", encoding="utf-8") as f:
+              caimito = json.load(f)
+
+          for meta in (shusky, caimito):
+              subprocess.run(
+                  ["sha256sum", "-c", f"{meta['zip_name']}.sha256"],
+                  cwd="dist-release",
+                  check=True,
+              )
+
+          repo = os.environ["REPO_NAME"]
+          branch = os.environ["BRANCH"]
+          lines = [
+              f"## ArisePixelKernel `{os.environ['KVER']}` ({os.environ['ANDROID_RELEASE_LABEL']} · {os.environ['DISPLAY_DATE']})",
+              "",
+              f"Matched full-kernel builds for Google Pixel 8 / 8 Pro (`shusky`) and Pixel 9 / 9 Pro / 9 Pro XL (`caimito`) running **{os.environ['ANDROID_RELEASE_LABEL']}**. Keeps `dm-verity` enforcing with zero data wipe.",
+              "",
+              "### Downloads",
+              "",
+              "| Device Group | Models | Archive | SHA-256 |",
+              "|---|---|---|---|",
+              f"| `shusky` | Pixel 8 / Pixel 8 Pro | `{shusky['zip_name']}` | `{shusky['zip_sha256']}` |",
+              f"| `caimito` | Pixel 9 / Pixel 9 Pro / Pixel 9 Pro XL | `{caimito['zip_name']}` | `{caimito['zip_sha256']}` |",
+              "",
+              "### Quick Install",
+              "",
+              "1. Download the ZIP matching your device (`shusky` for Pixel 8 series, `caimito` for Pixel 9 series).",
+              "2. Flash the single ZIP in **Kernel Flasher** or **OrangeFox Recovery**.",
+              "3. Reboot into Android.",
+              "",
+              "> **Root note:** Existing KernelSU-Next (LKM) installations are updated automatically, and Magisk is left untouched. If you ever need `kernelsu.ko` for manual `init_boot` patching, you can extract `kernelsu.ko` directly from inside the downloaded ZIP (most users do not need this).",
+              "",
+              "### Build Metadata",
+              "",
+              f"- **Branch:** `{branch}`",
+              f"- **Upstream Tag:** `{os.environ['UPSTREAM_TAG']}`",
+              f"- **`kernel_pixel_6.1` SHA:** `{os.environ['PIXEL_SHA']}`",
+              f"- **`kernel_common-6.1` SHA:** `{os.environ['COMMON_SHA']}`",
+              f"- **`shusky` Release:** `{shusky['krel']}`",
+              f"- **`caimito` Release:** `{caimito['krel']}`",
+              "",
+              f"See [README.md](https://github.com/{repo}/blob/{branch}/README.md) for usage instructions and [CHANGELOG.md](https://github.com/{repo}/blob/{branch}/CHANGELOG.md) for full technical details.",
+          ]
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          with open("/tmp/release-assets.txt", "w", encoding="utf-8") as f:
+              for meta in (shusky, caimito):
+                  f.write(f"dist-release/{meta['zip_name']}\n")
+                  f.write(f"dist-release/{meta['zip_name']}.sha256\n")
+          PY
+
+          mapfile -t ASSETS < /tmp/release-assets.txt
+          test "${#ASSETS[@]}" -eq 4
+
+          if [ "$CLEAN_ORPHAN_TAG" = "true" ] && ! gh release view "$EFFECTIVE_TAG" --repo "$REPO_NAME" >/dev/null 2>&1; then
+            gh api -X DELETE "repos/${REPO_NAME}/git/refs/tags/${EFFECTIVE_TAG}" >/dev/null 2>&1 || true
+          fi
+
+          if [ "$IS_LATEST" = "true" ]; then
+            LATEST_FLAG="--latest"
+          else
+            LATEST_FLAG="--latest=false"
+          fi
+
+          gh release create "$EFFECTIVE_TAG" \
+            "${ASSETS[@]}" \
+            --repo "$REPO_NAME" \
+            --target "$TARGET_SHA" \
+            --title "ArisePixelKernel ${KVER} (${ANDROID_RELEASE_LABEL} · ${DISPLAY_DATE})" \
+            --notes-file /tmp/release-notes.md \
+            "$LATEST_FLAG"

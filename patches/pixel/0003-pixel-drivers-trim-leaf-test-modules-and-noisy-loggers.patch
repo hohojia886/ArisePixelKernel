@@ -1,0 +1,250 @@
+From 7847df449296e3a118992b2fe4c15eae13a0c2b8 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sat, 26 Dec 2026 15:50:00 -0800
+Subject: [PATCH] pixel: drivers: silence noisy hot-path loggers and trim leaf
+ test modules
+
+- Remove max77779_fg register-dump logging from max77779_fg_monitor_log_data()
+  while keeping max77779_fg_update_battery_qh_based_capacity().
+- Demote noisy gs_panel, exynos_drm_decon, and exynos-pd_hsi0 info logs to dbg.
+- Trim 4 verified zero-export leaf test modules across defconfigs, BUILD.bazel,
+  vendor_ramdisk.modules.*, and vendor_dlkm.blocklist.*:
+  exynos-debug-test.ko, acpm_mbox_test.ko, gs-panel-common-test.ko,
+  and panel-gs-tk4c-test.ko.
+---
+ private/devices/google/caimito/BUILD.bazel          |  2 --
+ private/devices/google/caimito/caimito_defconfig    |  1 -
+ .../google/caimito/vendor_dlkm.blocklist.caimito    |  2 --
+ private/devices/google/zuma/BUILD.bazel             |  2 --
+ .../devices/google/zuma/vendor_ramdisk.modules.zuma |  1 -
+ private/devices/google/zuma/zuma_defconfig          |  2 --
+ private/devices/google/zumapro/BUILD.bazel          |  2 --
+ .../google/zumapro/vendor_ramdisk.modules.zumapro   |  1 -
+ private/devices/google/zumapro/zumapro_defconfig    |  2 --
+ private/google-modules/bms/max77779_fg.c            | 13 +------------
+ .../display/common/gs_panel/gs_panel.c              |  2 +-
+ .../display/samsung/exynos_drm_decon.c              |  2 +-
+ .../soc/gs/drivers/soc/google/exynos-pd_hsi0.c      |  2 +-
+ 13 files changed, 4 insertions(+), 30 deletions(-)
+
+diff --git a/private/devices/google/caimito/BUILD.bazel b/private/devices/google/caimito/BUILD.bazel
+index f56bd92a..adc2ab0b 100644
+--- a/private/devices/google/caimito/BUILD.bazel
++++ b/private/devices/google/caimito/BUILD.bazel
+@@ -28,14 +28,12 @@ device_build(
+         "//private/google-modules/amplifiers/cs40l26",
+         "//private/google-modules/amplifiers/snd_soc_wm_adsp:snd-soc-wm-adsp",
+         "//private/google-modules/bluetooth/broadcom:bluetooth.broadcom",
+-        "//private/google-modules/display/common/panel_tests",
+         "//private/google-modules/display/common/panels",
+         "//private/google-modules/display/panels/caimito:panel-gs-cm4",
+         "//private/google-modules/display/panels/caimito:panel-gs-km4",
+         "//private/google-modules/display/panels/caimito:panel-gs-tk4a",
+         "//private/google-modules/display/panels/caimito:panel-gs-tk4b",
+         "//private/google-modules/display/panels/caimito:panel-gs-tk4c",
+-        "//private/google-modules/display/panels/caimito:panel-gs-tk4c-test",
+         "//private/google-modules/fingerprint/qcom/qfs4008:qbt_handler",
+         "//private/google-modules/gps/broadcom/bcm47765",
+         "//private/google-modules/nfc",
+diff --git a/private/devices/google/caimito/caimito_defconfig b/private/devices/google/caimito/caimito_defconfig
+index c4bacea2..650d4324 100644
+--- a/private/devices/google/caimito/caimito_defconfig
++++ b/private/devices/google/caimito/caimito_defconfig
+@@ -1,6 +1,5 @@
+ # private/google-modules/display/common/Kconfig
+ CONFIG_GS_PANEL_SIMPLE=m
+-CONFIG_COMMON_PANEL_TEST=m
+ 
+ # private/google-modules/fingerprint/qcom/qfs4008/Kconfig
+ CONFIG_QCOM_QBT_HANDLER=m
+diff --git a/private/devices/google/caimito/vendor_dlkm.blocklist.caimito b/private/devices/google/caimito/vendor_dlkm.blocklist.caimito
+index a4dfda25..37972eb5 100644
+--- a/private/devices/google/caimito/vendor_dlkm.blocklist.caimito
++++ b/private/devices/google/caimito/vendor_dlkm.blocklist.caimito
+@@ -1,7 +1,5 @@
+ blocklist bcmdhd4390
+ blocklist cs40l26_i2c
+-blocklist gs-panel-common-test.ko
+-blocklist panel-gs-tk4c-test.ko
+ blocklist pwm_exynos
+ blocklist rt4539_bl
+ blocklist sec_touch
+diff --git a/private/devices/google/zuma/BUILD.bazel b/private/devices/google/zuma/BUILD.bazel
+index 51c5f704..e1afcaf6 100644
+--- a/private/devices/google/zuma/BUILD.bazel
++++ b/private/devices/google/zuma/BUILD.bazel
+@@ -74,7 +74,6 @@ kernel_module(
+         "drivers/regulator/slg51002-regulator.ko",
+         "drivers/rtc/rtc-s2mpg14.ko",
+         "drivers/soc/google/acpm/acpm_flexpmu_dbg.ko",
+-        "drivers/soc/google/acpm/acpm_mbox_test.ko",
+         "drivers/soc/google/acpm/gs_acpm.ko",
+         "drivers/soc/google/acpm/power_stats.ko",
+         "drivers/soc/google/bcm_dbg.ko",
+@@ -89,7 +88,6 @@ kernel_module(
+         "drivers/soc/google/debug/exynos-adv-tracer-s2d.ko",
+         "drivers/soc/google/debug/exynos-coresight.ko",
+         "drivers/soc/google/debug/exynos-coresight-etm.ko",
+-        "drivers/soc/google/debug/exynos-debug-test.ko",
+         "drivers/soc/google/debug/exynos-ecc-handler.ko",
+         "drivers/soc/google/debug/itmon.ko",
+         "drivers/soc/google/debug/pixel-boot-metrics.ko",
+diff --git a/private/devices/google/zuma/vendor_ramdisk.modules.zuma b/private/devices/google/zuma/vendor_ramdisk.modules.zuma
+index 43effbf8..cdd73219 100644
+--- a/private/devices/google/zuma/vendor_ramdisk.modules.zuma
++++ b/private/devices/google/zuma/vendor_ramdisk.modules.zuma
+@@ -19,7 +19,6 @@ extra/private/google-modules/soc/gs/drivers/dma/samsung-dma.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/dss.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/debug-snapshot-debug-kinfo.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/ehld.ko
+-extra/private/google-modules/soc/gs/drivers/soc/google/debug/exynos-debug-test.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/pixel-debug-test.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/itmon.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/bookerci.ko
+diff --git a/private/devices/google/zuma/zuma_defconfig b/private/devices/google/zuma/zuma_defconfig
+index cddeb678..6ee396fe 100644
+--- a/private/devices/google/zuma/zuma_defconfig
++++ b/private/devices/google/zuma/zuma_defconfig
+@@ -137,7 +137,6 @@ CONFIG_EXYNOS_CPUPM=m
+ CONFIG_GS_ACPM=m
+ CONFIG_ACPM_FLEXPMU_DBG=m
+ CONFIG_ACPM_POWER_STATS=m
+-CONFIG_ACPM_MBOX_TEST=m
+ CONFIG_ACPM_DVFS=m
+ CONFIG_ECT=m
+ CONFIG_EXYNOS_DVFS_MANAGER=m
+@@ -157,7 +156,6 @@ CONFIG_DEBUG_SNAPSHOT=m
+ CONFIG_DEBUG_SNAPSHOT_NR_CPUS=9
+ CONFIG_DEBUG_SNAPSHOT_DEBUG_KINFO=m
+ CONFIG_EXYNOS_EHLD=m
+-CONFIG_EXYNOS_DEBUG_TEST=m
+ CONFIG_PIXEL_DEBUG_TEST=m
+ CONFIG_EXYNOS_ITMON=m
+ CONFIG_EXYNOS_CORESIGHT=m
+diff --git a/private/devices/google/zumapro/BUILD.bazel b/private/devices/google/zumapro/BUILD.bazel
+index 616cb635..f4624466 100644
+--- a/private/devices/google/zumapro/BUILD.bazel
++++ b/private/devices/google/zumapro/BUILD.bazel
+@@ -75,7 +75,6 @@ kernel_module(
+         "drivers/regulator/slg51002-regulator.ko",
+         "drivers/rtc/rtc-s2mpg14.ko",
+         "drivers/soc/google/acpm/acpm_flexpmu_dbg.ko",
+-        "drivers/soc/google/acpm/acpm_mbox_test.ko",
+         "drivers/soc/google/acpm/gs_acpm.ko",
+         "drivers/soc/google/acpm/power_stats.ko",
+         "drivers/soc/google/bcm_dbg.ko",
+@@ -89,7 +88,6 @@ kernel_module(
+         "drivers/soc/google/debug/exynos-adv-tracer-s2d.ko",
+         "drivers/soc/google/debug/exynos-coresight.ko",
+         "drivers/soc/google/debug/exynos-coresight-etm.ko",
+-        "drivers/soc/google/debug/exynos-debug-test.ko",
+         "drivers/soc/google/debug/exynos-ecc-handler.ko",
+         "drivers/soc/google/debug/itmon.ko",
+         "drivers/soc/google/debug/pixel-boot-metrics.ko",
+diff --git a/private/devices/google/zumapro/vendor_ramdisk.modules.zumapro b/private/devices/google/zumapro/vendor_ramdisk.modules.zumapro
+index 5577ae7d..72c283e0 100755
+--- a/private/devices/google/zumapro/vendor_ramdisk.modules.zumapro
++++ b/private/devices/google/zumapro/vendor_ramdisk.modules.zumapro
+@@ -19,7 +19,6 @@ extra/private/google-modules/soc/gs/drivers/dma/samsung-dma.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/dss.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/debug-snapshot-debug-kinfo.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/ehld.ko
+-extra/private/google-modules/soc/gs/drivers/soc/google/debug/exynos-debug-test.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/pixel-debug-test.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/itmon.ko
+ extra/private/google-modules/soc/gs/drivers/soc/google/debug/bookerci.ko
+diff --git a/private/devices/google/zumapro/zumapro_defconfig b/private/devices/google/zumapro/zumapro_defconfig
+index c83b52f0..b7cf7722 100644
+--- a/private/devices/google/zumapro/zumapro_defconfig
++++ b/private/devices/google/zumapro/zumapro_defconfig
+@@ -136,7 +136,6 @@ CONFIG_EXYNOS_CPUPM=m
+ CONFIG_GS_ACPM=m
+ CONFIG_ACPM_FLEXPMU_DBG=m
+ CONFIG_ACPM_POWER_STATS=m
+-CONFIG_ACPM_MBOX_TEST=m
+ CONFIG_ACPM_DVFS=m
+ CONFIG_ECT=m
+ CONFIG_EXYNOS_DVFS_MANAGER=m
+@@ -156,7 +155,6 @@ CONFIG_DEBUG_SNAPSHOT=m
+ CONFIG_DEBUG_SNAPSHOT_NR_CPUS=9
+ CONFIG_DEBUG_SNAPSHOT_DEBUG_KINFO=m
+ CONFIG_EXYNOS_EHLD=m
+-CONFIG_EXYNOS_DEBUG_TEST=m
+ CONFIG_PIXEL_DEBUG_TEST=m
+ CONFIG_EXYNOS_ITMON=m
+ CONFIG_EXYNOS_CORESIGHT=m
+diff --git a/private/google-modules/bms/max77779_fg.c b/private/google-modules/bms/max77779_fg.c
+index d608436b..7677fa1f 100644
+--- a/private/google-modules/bms/max77779_fg.c
++++ b/private/google-modules/bms/max77779_fg.c
+@@ -1299,9 +1299,8 @@ static int max77779_fg_monitor_log_learning(struct max77779_fg_chip *chip, enum
+ 
+ static int max77779_fg_monitor_log_data(struct max77779_fg_chip *chip, bool force_log)
+ {
+-	int ret, charge_counter = -1;
++	int ret;
+ 	u16 repsoc, data;
+-	char buf[256] = { 0 };
+ 
+ 	ret = REGMAP_READ(&chip->regmap, MAX77779_FG_RepSOC, &data);
+ 	if (ret < 0)
+@@ -1311,17 +1310,7 @@ static int max77779_fg_monitor_log_data(struct max77779_fg_chip *chip, bool forc
+ 	if (repsoc == chip->pre_repsoc && !force_log)
+ 		return ret;
+ 
+-	ret = maxfg_reg_log_data(&chip->regmap, &chip->regmap_debug, buf);
+-	if (ret < 0)
+-		return ret;
+-
+ 	ret = max77779_fg_update_battery_qh_based_capacity(chip);
+-	if (ret == 0)
+-		charge_counter = reg_to_capacity_uah(chip->current_capacity, chip);
+-
+-	gbms_logbuffer_devlog(chip->monitor_log, chip->dev, LOGLEVEL_INFO, 0, LOGLEVEL_INFO,
+-			      "0x%04X %02X:%04X %s CC:%d", MONITOR_TAG_RM, MAX77779_FG_RepSOC, data,
+-			      buf, charge_counter);
+ 
+ 	/* Log learning entry when reaching 100% and each % drop for SoC < 10% */
+ 	if (chip->pre_repsoc > 0 && chip->pre_repsoc < 100 && repsoc == 100)
+diff --git a/private/google-modules/display/common/gs_panel/gs_panel.c b/private/google-modules/display/common/gs_panel/gs_panel.c
+index 6c67f456..d807f3c3 100644
+--- a/private/google-modules/display/common/gs_panel/gs_panel.c
++++ b/private/google-modules/display/common/gs_panel/gs_panel.c
+@@ -1193,7 +1193,7 @@ static int gs_update_backlight_status(struct backlight_device *bl)
+ 		dev_dbg(dev, "bl range is changed to %d\n", bl_range);
+ 	}
+ 
+-	dev_info(dev, "req: %d, br: %d\n", bl->props.brightness, brightness);
++	dev_dbg(dev, "req: %d, br: %d\n", bl->props.brightness, brightness);
+ 
+ 	mutex_unlock(&ctx->mode_lock); /*TODO(b/267170999): MODE*/
+ 	PANEL_ATRACE_END(__func__);
+diff --git a/private/google-modules/display/samsung/exynos_drm_decon.c b/private/google-modules/display/samsung/exynos_drm_decon.c
+index 9819ffd1..dafa0974 100644
+--- a/private/google-modules/display/samsung/exynos_drm_decon.c
++++ b/private/google-modules/display/samsung/exynos_drm_decon.c
+@@ -1342,7 +1342,7 @@ static void decon_mode_update_bts(struct decon_device *decon,
+ 	decon->config.image_width = mode->hdisplay;
+ 	decon->config.image_height = mode->vdisplay;
+ 
+-	decon_info(decon, "update decon bts for mode: %s(%x:%d)(bts fps:%u mode:%d op:%u)\n",
++	decon_debug(decon, "update decon bts for mode: %s(%x:%d)(bts fps:%u mode:%d op:%u)\n",
+ 		   mode->name, mode->flags, mode->clock, decon->bts.fps, mode_bts_fps,
+ 		   decon->bts.op_rate);
+ 
+diff --git a/private/google-modules/soc/gs/drivers/soc/google/exynos-pd_hsi0.c b/private/google-modules/soc/gs/drivers/soc/google/exynos-pd_hsi0.c
+index 7356cc27..d761ad78 100644
+--- a/private/google-modules/soc/gs/drivers/soc/google/exynos-pd_hsi0.c
++++ b/private/google-modules/soc/gs/drivers/soc/google/exynos-pd_hsi0.c
+@@ -97,7 +97,7 @@ int exynos_pd_hsi0_ldo_manual_control(bool on)
+ {
+ 	struct exynos_pd_hsi0_data *hsi0_data;
+ 
+-	pr_info("%s ldo = %d\n", __func__, on);
++	pr_debug("%s ldo = %d\n", __func__, on);
+ 
+ 	hsi0_data = exynos_pd_hsi0_get_struct();
+ 	if (!hsi0_data)
+-- 
+2.56.1
+

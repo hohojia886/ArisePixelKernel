@@ -1,0 +1,128 @@
+From afaee811511e8246c188c8c3dd2fc06755f3a868 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Mon, 28 Dec 2026 19:21:38 +0000
+Subject: [PATCH] build: kleaf: enable flattened vendor_dlkm and system_dlkm
+ images
+
+Match Stock Google Pixel Factory Image /lib/modules/*.ko layout (depth <= 3)
+so OrangeFox Recovery R12+ ko-fetch loads matched touch and haptics modules
+instead of skipping nested kernel release directories.
+
+- build/kernel/build_utils.sh: stage flattened DLKM trees in a temp dir
+  outside staging_dir (keeping *_staging_archive.tar.gz clean), copy *.ko
+  without GNU cp -t while failing on duplicate basenames, preserve optional
+  modules.softdep, modules.blocklist, and etc/ (init.insmod.*.cfg), and
+  rewrite modules.dep basenames cleanly under /${image_type}/lib/modules/.
+- private/devices/google/common/kleaf/device_build.bzl: enable
+  build_system_dlkm_flatten and build_vendor_dlkm_flatten.
+---
+ build/kernel/build_utils.sh                   | 70 ++++++++++++++-----
+ .../google/common/kleaf/device_build.bzl      |  2 +
+ 2 files changed, 53 insertions(+), 19 deletions(-)
+
+diff --git a/build/kernel/build_utils.sh b/build/kernel/build_utils.sh
+index d3d2065..c36d4d5 100644
+--- a/build/kernel/build_utils.sh
++++ b/build/kernel/build_utils.sh
+@@ -312,7 +312,7 @@ function create_modules_staging() {
+ }
+ 
+ function build_flattened_dlkm_image() {
+-  # $1 - image name - either vendor_dlkm.flattened.img or system_dlkm.flattened.img
++  # $1 - image name - either vendor_dlkm.flatten.img or system_dlkm.flatten.<fs>.img
+   # $2 - staging dir
+   # $3 - props file
+   # $4 - dist_dir
+@@ -332,25 +332,57 @@ function build_flattened_dlkm_image() {
+     exit 1
+   fi
+ 
+-  mkdir -p ${staging_dir}/flatten/lib/modules
+-  cp $(find ${staging_dir} -type f -name "*.ko") ${staging_dir}/flatten/lib/modules
+-  # Copy required depmod artifacts and scrub required files to correct paths
+-  cp $(find ${staging_dir} -name "modules.dep") ${staging_dir}/flatten/lib/modules
+-  # Copy modules aliases definitions
+-  cp $(find ${staging_dir} -name "modules.alias") ${staging_dir}/flatten/lib/modules
+-  # Remove existing paths leaving just basenames
+-  sed -i 's/\(kernel\|extra\)[^:[:space:]]*\/\([^:[:space:]]*\.ko\)/\2/g' ${staging_dir}/flatten/lib/modules/modules.dep
+-  # Prefix /system/lib/modules/ for every module
+-  sed -i "s#\([^:[:space:]]*\.ko\)#/${image_type}/lib/modules/\1#g" ${staging_dir}/flatten/lib/modules/modules.dep
+-  cp $(find ${staging_dir} -name "modules.load") ${staging_dir}/flatten/lib/modules
+-  sed -i 's#.*/##' ${staging_dir}/flatten/lib/modules/modules.load
+-  # Copy the flattened version of modules.load to the dist directory to be
+-  # consistent with the non-flattened output.
+-  cp ${staging_dir}/flatten/lib/modules/modules.load ${dist_dir}/${image_type}_dlkm.flatten.modules.load
+-
+-  build_image "${staging_dir}/flatten" "${props_file}" \
+-  "${dist_dir}/${image_name}" /dev/null
++  local modules_root_dir
++  modules_root_dir=$(echo ${staging_dir}/lib/modules/*)
++  if [[ ! -d "${modules_root_dir}" ]]; then
++    echo "ERROR: Missing modules root directory under ${staging_dir}/lib/modules" >&2
++    exit 1
++  fi
++
++  # Stage outside staging_dir so *_staging_archive.tar.gz stays clean.
++  local flatten_dir
++  flatten_dir="$(mktemp -d)"
++  (
++    trap 'rm -rf "${flatten_dir}"' EXIT
++    mkdir -p "${flatten_dir}/lib/modules"
++
++    local ko base
++    while IFS= read -r ko; do
++      [ -n "${ko}" ] || continue
++      base=$(basename "${ko}")
++      if [[ -e "${flatten_dir}/lib/modules/${base}" ]]; then
++        echo "ERROR: Duplicate module basename '${base}' while flattening ${image_name}" >&2
++        exit 1
++      fi
++      cp "${ko}" "${flatten_dir}/lib/modules/${base}"
++    done < <(find "${modules_root_dir}" -type f -name "*.ko" | sort)
++
++    # Copy required depmod artifacts and optional metadata files
++    cp "${modules_root_dir}/modules.dep" "${flatten_dir}/lib/modules/"
++    cp "${modules_root_dir}/modules.alias" "${flatten_dir}/lib/modules/"
++    if [[ -f "${modules_root_dir}/modules.softdep" ]]; then
++      cp "${modules_root_dir}/modules.softdep" "${flatten_dir}/lib/modules/"
++    fi
++    if [[ -f "${modules_root_dir}/modules.blocklist" ]]; then
++      cp "${modules_root_dir}/modules.blocklist" "${flatten_dir}/lib/modules/"
++    fi
++    if [[ -d "${staging_dir}/etc" ]]; then
++      cp -r "${staging_dir}/etc" "${flatten_dir}/"
++    fi
+ 
++    # Remove existing paths leaving just basenames, then prefix /${image_type}/lib/modules/
++    sed -i 's/\(kernel\|extra\)[^:[:space:]]*\/\([^:[:space:]\/]*\.ko\)/\2/g' "${flatten_dir}/lib/modules/modules.dep"
++    sed -i "s#\([^:[:space:]]*\.ko\)#/${image_type}/lib/modules/\1#g" "${flatten_dir}/lib/modules/modules.dep"
++
++    cp "${modules_root_dir}/modules.load" "${flatten_dir}/lib/modules/"
++    sed -i 's#.*/##' "${flatten_dir}/lib/modules/modules.load"
++    # Copy the flattened version of modules.load to the dist directory to be
++    # consistent with the non-flattened output.
++    cp "${flatten_dir}/lib/modules/modules.load" "${dist_dir}/${image_type}_dlkm.flatten.modules.load"
++
++    build_image "${flatten_dir}" "${props_file}" \
++      "${dist_dir}/${image_name}" /dev/null
++  )
+ }
+ 
+ function build_system_dlkm() {
+diff --git a/private/devices/google/common/kleaf/device_build.bzl b/private/devices/google/common/kleaf/device_build.bzl
+index d6052e5..169ecbb 100644
+--- a/private/devices/google/common/kleaf/device_build.bzl
++++ b/private/devices/google/common/kleaf/device_build.bzl
+@@ -407,7 +407,9 @@ def device_build(
+         build_initramfs = True,
+         build_vendor_kernel_boot = build_vendor_kernel_boot,
+         build_system_dlkm = build_system_dlkm,
++        build_system_dlkm_flatten = build_system_dlkm,
+         build_vendor_dlkm = build_vendor_dlkm,
++        build_vendor_dlkm_flatten = build_vendor_dlkm,
+         build_dtbo = build_dtbo,
+         boot_image_outs = ["vendor_kernel_boot.img"] if build_vendor_kernel_boot else [],
+         ramdisk_compression = "lz4",
+-- 
+2.56.1
+

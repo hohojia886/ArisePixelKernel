@@ -1,0 +1,661 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Mon, 28 Dec 2026 23:20:46 +0000
+Subject: [PATCH] soc: google: vh_sched, pm_qos, acme, cpif: core
+ optimizations
+
+- vh/kernel/sched/fair.c: mirror mainline PELT task_runnable() guard in
+  rvh_util_est_update_pixel_mod() to avoid underestimating task utilization.
+- exynos_pm_qos: remove global exynos_pm_qos_lock rwlock, debugfs dump, and
+  unexported flags helpers while guarding per-class plist ops with
+  spin_lock_irqsave(&c->lock, flags). Keep static exynos_plist_{add,del}()
+  because lib/plist.c does not export plist_add/plist_del to modules.
+- exynos-acme: fix racy check in apply_thermal_pressure() (Sultan
+  b38515f0ff) and register Energy Model after cpufreq driver init (Sultan
+  4e1e68c35c).
+- cpif (s5300/s5400): stop pinning wakeup/retry workers to CPU 2 (Sultan
+  6d489def9c/022bfc2922) and silence doorbell reserve log spam (Sultan
+  751cfea139/c3dbf6d08a). Leave tpmon boosts untouched.
+---
+ .../radio/samsung/s5300/link_device.c         |   4 +-
+ .../radio/samsung/s5300/modem_ctrl_s5100.c    |  10 +-
+ .../radio/samsung/s5300/s51xx_pcie.c          |   4 +-
+ .../radio/samsung/s5400/link_device.c         |   4 +-
+ .../radio/samsung/s5400/modem_ctrl_s5100.c    |  10 +-
+ .../radio/samsung/s5400/s51xx_pcie.c          |   4 +-
+ .../soc/gs/drivers/cpufreq/exynos-acme.c      |  34 +++-
+ .../soc/gs/drivers/soc/google/exynos_pm_qos.c | 173 +-----------------
+ .../drivers/soc/google/vh/kernel/sched/fair.c |  12 ++
+ .../soc/gs/include/soc/google/exynos_pm_qos.h |  24 +--
+ 10 files changed, 64 insertions(+), 215 deletions(-)
+
+diff --git a/private/google-modules/radio/samsung/s5300/link_device.c b/private/google-modules/radio/samsung/s5300/link_device.c
+index 51d6525..c3e43a6 100644
+--- a/private/google-modules/radio/samsung/s5300/link_device.c
++++ b/private/google-modules/radio/samsung/s5300/link_device.c
+@@ -2724,14 +2724,14 @@ static void pcie_send_ap2cp_irq(struct mem_link_device *mld, u16 mask)
+ 	spin_lock_irqsave(&mc->pcie_tx_lock, flags);
+ 
+ 	if (mutex_is_locked(&mc->pcie_onoff_lock)) {
+-		mif_info_limited("Reserve doorbell interrupt: PCI on/off working\n");
++		mif_debug("Reserve doorbell interrupt: PCI on/off working\n");
+ 		set_ctrl_msg(&mld->ap2cp_msg, mask);
+ 		mc->reserve_doorbell_int = true;
+ 		goto exit;
+ 	}
+ 
+ 	if (!mc->pcie_powered_on) {
+-		mif_info_limited("Reserve doorbell interrupt: PCI not powered on\n");
++		mif_debug("Reserve doorbell interrupt: PCI not powered on\n");
+ 		set_ctrl_msg(&mld->ap2cp_msg, mask);
+ 		mc->reserve_doorbell_int = true;
+ 		s5100_try_gpio_cp_wakeup(mc);
+diff --git a/private/google-modules/radio/samsung/s5300/modem_ctrl_s5100.c b/private/google-modules/radio/samsung/s5300/modem_ctrl_s5100.c
+index e87de52..e8a128f 100644
+--- a/private/google-modules/radio/samsung/s5300/modem_ctrl_s5100.c
++++ b/private/google-modules/radio/samsung/s5300/modem_ctrl_s5100.c
+@@ -54,8 +54,6 @@ static int s5100_lcd_notifier(struct notifier_block *notifier,
+ 
+ #define msecs_to_loops(t) (loops_per_jiffy / 1000 * HZ * t)
+ 
+-#define RUNTIME_PM_AFFINITY_CORE 2
+-
+ static struct modem_ctl *g_mc;
+ 
+ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off);
+@@ -349,7 +347,7 @@ static irqreturn_t ap_wakeup_handler(int irq, void *data)
+ 		(gpio_val == 1 ? IRQF_TRIGGER_LOW : IRQF_TRIGGER_HIGH));
+ 	mif_enable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
+ 
+-	queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
++	queue_work(mc->wakeup_wq,
+ 			(gpio_val == 1 ? &mc->wakeup_work : &mc->suspend_work));
+ 
+ 	return IRQ_HANDLED;
+@@ -2008,7 +2006,7 @@ static int s5100_pm_notifier(struct notifier_block *notifier,
+ 				(gpio_val == 1 ? IRQF_TRIGGER_LOW : IRQF_TRIGGER_HIGH));
+ 			mif_enable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
+ 
+-			queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
++			queue_work(mc->wakeup_wq,
+ 				(gpio_val == 1 ? &mc->wakeup_work : &mc->suspend_work));
+ 		}
+ 		spin_unlock_irqrestore(&mc->pcie_pm_lock, flags);
+@@ -2167,14 +2165,14 @@ static int s5100_call_state_notifier(struct notifier_block *nb,
+ 			cpif_wake_unlock(mc->ws_wrst);
+ 			logbuffer_log(mc->log, "released wrst wakelock after voice call");
+ 		}
+-		queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
++		queue_work(mc->wakeup_wq,
+ 			&mc->call_off_work);
+ 		break;
+ 	case MODEM_VOICE_CALL_ON:
+ 		mc->pcie_voice_call_on = true;
+ 		if (mc->mdm_data->mif_off_during_volte)
+ 			mif_enable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_CP_WRST_N]);
+-		queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
++		queue_work(mc->wakeup_wq,
+ 			&mc->call_on_work);
+ 		break;
+ 	default:
+diff --git a/private/google-modules/radio/samsung/s5300/s51xx_pcie.c b/private/google-modules/radio/samsung/s5300/s51xx_pcie.c
+index e6d0fd8..26c979e 100644
+--- a/private/google-modules/radio/samsung/s5300/s51xx_pcie.c
++++ b/private/google-modules/radio/samsung/s5300/s51xx_pcie.c
+@@ -342,7 +342,7 @@ static void s51xx_pcie_event_cb(struct exynos_pcie_notify *noti)
+ 
+ 		if (mc->pcie_linkdown_retry_cnt++ < 10) {
+ 			mif_err("[%d] retry pcie poweron !!!\n", mc->pcie_linkdown_retry_cnt);
+-			queue_work_on(2, mc->wakeup_wq, &mc->wakeup_work);
++			queue_work(mc->wakeup_wq, &mc->wakeup_work);
+ 		} else {
+ 			mif_err("[%d] force crash !!!\n", mc->pcie_linkdown_retry_cnt);
+ 			exynos_pcie_rc_dump_all_status(mc->pcie_ch_num);
+@@ -354,7 +354,7 @@ static void s51xx_pcie_event_cb(struct exynos_pcie_notify *noti)
+ 
+ 		if (mc->pcie_cto_retry_cnt++ < 10) {
+ 			mif_err("[%d] retry pcie poweron !!!\n", mc->pcie_cto_retry_cnt);
+-			queue_work_on(2, mc->wakeup_wq, &mc->wakeup_work);
++			queue_work(mc->wakeup_wq, &mc->wakeup_work);
+ 		} else {
+ 			mif_err("[%d] force crash !!!\n", mc->pcie_cto_retry_cnt);
+ 			exynos_pcie_rc_dump_all_status(mc->pcie_ch_num);
+diff --git a/private/google-modules/radio/samsung/s5400/link_device.c b/private/google-modules/radio/samsung/s5400/link_device.c
+index b507a16..b3cd78a 100644
+--- a/private/google-modules/radio/samsung/s5400/link_device.c
++++ b/private/google-modules/radio/samsung/s5400/link_device.c
+@@ -2805,14 +2805,14 @@ static void pcie_send_ap2cp_irq(struct mem_link_device *mld, u16 mask)
+ 	spin_lock_irqsave(&mc->pcie_tx_lock, flags);
+ 
+ 	if (mutex_is_locked(&mc->pcie_onoff_lock)) {
+-		mif_info_limited("Reserve doorbell interrupt: PCI on/off working\n");
++		mif_debug("Reserve doorbell interrupt: PCI on/off working\n");
+ 		set_ctrl_msg(&mld->ap2cp_msg, mask);
+ 		mc->reserve_doorbell_int = true;
+ 		goto exit;
+ 	}
+ 
+ 	if (!mc->pcie_powered_on) {
+-		mif_info_limited("Reserve doorbell interrupt: PCI not powered on\n");
++		mif_debug("Reserve doorbell interrupt: PCI not powered on\n");
+ 		set_ctrl_msg(&mld->ap2cp_msg, mask);
+ 		mc->reserve_doorbell_int = true;
+ 		s5100_try_gpio_cp_wakeup(mc);
+diff --git a/private/google-modules/radio/samsung/s5400/modem_ctrl_s5100.c b/private/google-modules/radio/samsung/s5400/modem_ctrl_s5100.c
+index b4a5eef..37c839c 100644
+--- a/private/google-modules/radio/samsung/s5400/modem_ctrl_s5100.c
++++ b/private/google-modules/radio/samsung/s5400/modem_ctrl_s5100.c
+@@ -52,8 +52,6 @@ static int s5100_lcd_notifier(struct notifier_block *notifier,
+ 
+ #define msecs_to_loops(t) (loops_per_jiffy / 1000 * HZ * t)
+ 
+-#define RUNTIME_PM_AFFINITY_CORE 2
+-
+ #define DEFAULT_TP_THRESHOLD 500 /* Mbps */
+ #define DEFAULT_TP_HYSTERESIS 100 /* Mbps */
+ #define CRASH_WAKELOCK_TIMEOUT_MS 10000
+@@ -433,7 +431,7 @@ static irqreturn_t ap_wakeup_handler(int irq, void *data)
+ 		(gpio_val == 1 ? IRQF_TRIGGER_LOW : IRQF_TRIGGER_HIGH));
+ 	mif_enable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
+ 
+-	queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
++	queue_work(mc->wakeup_wq,
+ 			(gpio_val == 1 ? &mc->wakeup_work : &mc->suspend_work));
+ 
+ irq_handled:
+@@ -2738,7 +2736,7 @@ static int s5100_pm_notifier(struct notifier_block *notifier,
+ 				(gpio_val == 1 ? IRQF_TRIGGER_LOW : IRQF_TRIGGER_HIGH));
+ 			mif_enable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
+ 
+-			queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
++			queue_work(mc->wakeup_wq,
+ 				(gpio_val == 1 ? &mc->wakeup_work : &mc->suspend_work));
+ 		}
+ 		spin_unlock_irqrestore(&mc->pcie_pm_lock, flags);
+@@ -2918,14 +2916,14 @@ static int s5100_call_state_notifier(struct notifier_block *nb,
+ 			cpif_wake_unlock(mc->ws_wrst);
+ 			logbuffer_log(mc->log, "released wrst wakelock after voice call");
+ 		}
+-		queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
++		queue_work(mc->wakeup_wq,
+ 			&mc->call_off_work);
+ 		break;
+ 	case MODEM_VOICE_CALL_ON:
+ 		mc->pcie_voice_call_on = true;
+ 		if (mc->mdm_data->mif_off_during_volte)
+ 			mif_enable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_CP_WRST_N]);
+-		queue_work_on(RUNTIME_PM_AFFINITY_CORE, mc->wakeup_wq,
++		queue_work(mc->wakeup_wq,
+ 			&mc->call_on_work);
+ 		break;
+ 	default:
+diff --git a/private/google-modules/radio/samsung/s5400/s51xx_pcie.c b/private/google-modules/radio/samsung/s5400/s51xx_pcie.c
+index f0208d2..59bb913 100644
+--- a/private/google-modules/radio/samsung/s5400/s51xx_pcie.c
++++ b/private/google-modules/radio/samsung/s5400/s51xx_pcie.c
+@@ -346,7 +346,7 @@ static void s51xx_pcie_event_cb(pcie_notify_t *noti)
+ 
+ 		if (mc->pcie_linkdown_retry_cnt++ < 10) {
+ 			mif_err("[%d] retry pcie poweron !!!\n", mc->pcie_linkdown_retry_cnt);
+-			queue_work_on(2, mc->wakeup_wq, &mc->wakeup_work);
++			queue_work(mc->wakeup_wq, &mc->wakeup_work);
+ 		} else {
+ 			mif_err("[%d] force crash !!!\n", mc->pcie_linkdown_retry_cnt);
+ 			pcie_dump_all_status(mc->pcie_ch_num);
+@@ -358,7 +358,7 @@ static void s51xx_pcie_event_cb(pcie_notify_t *noti)
+ 
+ 		if (mc->pcie_cto_retry_cnt++ < 10) {
+ 			mif_err("[%d] retry pcie poweron !!!\n", mc->pcie_cto_retry_cnt);
+-			queue_work_on(2, mc->wakeup_wq, &mc->wakeup_work);
++			queue_work(mc->wakeup_wq, &mc->wakeup_work);
+ 		} else {
+ 			mif_err("[%d] force crash !!!\n", mc->pcie_cto_retry_cnt);
+ 			pcie_dump_all_status(mc->pcie_ch_num);
+diff --git a/private/google-modules/soc/gs/drivers/cpufreq/exynos-acme.c b/private/google-modules/soc/gs/drivers/cpufreq/exynos-acme.c
+index 88890a6..824357f 100644
+--- a/private/google-modules/soc/gs/drivers/cpufreq/exynos-acme.c
++++ b/private/google-modules/soc/gs/drivers/cpufreq/exynos-acme.c
+@@ -197,18 +197,25 @@ static void apply_thermal_pressure(struct exynos_cpufreq_domain *domain,
+ {
+ 	cpumask_t *maskp;
+ 	unsigned long arch_capped_freq;
++	bool changed = false;
+ 
+-	if (!domain || (domain->capped_freq[thermal_actor] == capped_freq))
++	if (!domain)
+ 		return;
+ 
+ 	maskp = &domain->cpus;
+ 
+ 	spin_lock(&domain->thermal_update_lock);
+-	domain->capped_freq[thermal_actor] = capped_freq;
+-	arch_capped_freq = min(domain->capped_freq[TJ], domain->capped_freq[TSKIN]);
+-	arch_update_thermal_pressure(maskp, arch_capped_freq);
++	if (domain->capped_freq[thermal_actor] != capped_freq) {
++		domain->capped_freq[thermal_actor] = capped_freq;
++		arch_capped_freq = min(domain->capped_freq[TJ], domain->capped_freq[TSKIN]);
++		arch_update_thermal_pressure(maskp, arch_capped_freq);
++		changed = true;
++	}
+ 	spin_unlock(&domain->thermal_update_lock);
+ 
++	if (!changed)
++		return;
++
+ 	if (unlikely(trace_clock_set_rate_enabled()))
+ 		trace_clock_set_rate(domain->capped_freq_name[thermal_actor],
+ 				     domain->capped_freq[thermal_actor],
+@@ -1195,7 +1202,6 @@ static int init_domain(struct exynos_cpufreq_domain *domain,
+ 	unsigned long *freq_table;
+ 	unsigned int *volt_table;
+ 	const char *buf;
+-	struct device *cpu_dev;
+ 	int ret;
+ 	unsigned int resume_freq = 0;
+ 
+@@ -1386,14 +1392,23 @@ static int init_domain(struct exynos_cpufreq_domain *domain,
+ 	 */
+ 	init_dm(domain, dn);
+ 
+-	cpu_dev = get_cpu_device(cpumask_first(&domain->cpus));
+-	dev_pm_opp_of_register_em(cpu_dev, &domain->cpus);
+-
+ 	pr_info("Complete to initialize cpufreq-domain%d\n", domain->id);
+ 
+ 	return 0;
+ }
+ 
++static void register_energy_model(void)
++{
++	struct exynos_cpufreq_domain *domain;
++
++	list_for_each_entry(domain, &domains, list) {
++		int first_cpu = cpumask_first(&domain->cpus);
++		struct device *cpu_dev = get_cpu_device(first_cpu);
++
++		dev_pm_opp_of_register_em(cpu_dev, &domain->cpus);
++	}
++}
++
+ static int exynos_cpufreq_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *dn;
+@@ -1441,6 +1456,9 @@ static int exynos_cpufreq_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	/* Energy Model must be registered after CPUFreq is up */
++	register_energy_model();
++
+ 	/*
+ 	 * Post-initialization
+ 	 *
+diff --git a/private/google-modules/soc/gs/drivers/soc/google/exynos_pm_qos.c b/private/google-modules/soc/gs/drivers/soc/google/exynos_pm_qos.c
+index e9c45a8..a3fd1f1 100644
+--- a/private/google-modules/soc/gs/drivers/soc/google/exynos_pm_qos.c
++++ b/private/google-modules/soc/gs/drivers/soc/google/exynos_pm_qos.c
+@@ -30,7 +30,6 @@
+ #include <linux/module.h>
+ #include <linux/sched.h>
+ #include <linux/spinlock.h>
+-#include <linux/rwlock.h>
+ #include <linux/slab.h>
+ #include <linux/time.h>
+ #include <linux/fs.h>
+@@ -40,8 +39,6 @@
+ #include <linux/platform_device.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+-#include <linux/debugfs.h>
+-#include <linux/seq_file.h>
+ #include <linux/plist.h>
+ 
+ #include <linux/uaccess.h>
+@@ -58,7 +55,7 @@
+  * @node:	&struct plist_node pointer
+  * @head:	&struct plist_head pointer
+  */
+-void exynos_plist_add(struct plist_node *node, struct plist_head *head)
++static void exynos_plist_add(struct plist_node *node, struct plist_head *head)
+ {
+ 	struct plist_node *first, *iter, *prev = NULL;
+ 	struct list_head *node_next = &head->node_list;
+@@ -98,7 +95,7 @@ ins_node:
+  * @node:	&struct plist_node pointer - entry to be removed
+  * @head:	&struct plist_head pointer - list head
+  */
+-void exynos_plist_del(struct plist_node *node, struct plist_head *head)
++static void exynos_plist_del(struct plist_node *node, struct plist_head *head)
+ {
+ 	plist_check_head(head);
+ 
+@@ -121,18 +118,11 @@ void exynos_plist_del(struct plist_node *node, struct plist_head *head)
+ 	plist_check_head(head);
+ }
+ 
+-/*
+- * locking rule: all changes to constraints or notifiers lists
+- * or exynos_pm_qos_object list and exynos_pm_qos_objects need to happen with exynos_pm_qos_lock
+- * held, taken with _irqsave.  One lock to rule them all
+- */
+ struct exynos_pm_qos_object {
+ 	struct exynos_pm_qos_constraints *constraints;
+ 	char *name;
+ };
+ 
+-static DEFINE_RWLOCK(exynos_pm_qos_lock);
+-
+ static struct exynos_pm_qos_object null_exynos_pm_qos;
+ 
+ static BLOCKING_NOTIFIER_HEAD(device_throughput_notifier);
+@@ -667,19 +657,14 @@ int exynos_pm_qos_read_req_value(int pm_qos_class, struct exynos_pm_qos_request
+ 	struct plist_node *p;
+ 	unsigned long flags;
+ 
+-	read_lock_irqsave(&exynos_pm_qos_lock, flags);
+-
+-	spin_lock(&exynos_pm_qos_array[pm_qos_class]->constraints->lock);
++	spin_lock_irqsave(&exynos_pm_qos_array[pm_qos_class]->constraints->lock, flags);
+ 	plist_for_each(p, &exynos_pm_qos_array[pm_qos_class]->constraints->list) {
+ 		if (req == container_of(p, struct exynos_pm_qos_request, node)) {
+-			spin_unlock(&exynos_pm_qos_array[pm_qos_class]->constraints->lock);
+-			read_unlock_irqrestore(&exynos_pm_qos_lock, flags);
++			spin_unlock_irqrestore(&exynos_pm_qos_array[pm_qos_class]->constraints->lock, flags);
+ 			return p->prio;
+ 		}
+ 	}
+-	spin_unlock(&exynos_pm_qos_array[pm_qos_class]->constraints->lock);
+-
+-	read_unlock_irqrestore(&exynos_pm_qos_lock, flags);
++	spin_unlock_irqrestore(&exynos_pm_qos_array[pm_qos_class]->constraints->lock, flags);
+ 
+ 	return -ENODATA;
+ }
+@@ -690,71 +675,6 @@ static inline void exynos_pm_qos_set_value(struct exynos_pm_qos_constraints *c,
+ 	c->target_value = value;
+ }
+ 
+-static int exynos_pm_qos_debug_show(struct seq_file *s, void *unused)
+-{
+-	struct exynos_pm_qos_object *qos = (struct exynos_pm_qos_object *)s->private;
+-	struct exynos_pm_qos_constraints *c;
+-	struct exynos_pm_qos_request *req;
+-	char *type;
+-	unsigned long flags;
+-	int tot_reqs = 0;
+-	int active_reqs = 0;
+-
+-	if (IS_ERR_OR_NULL(qos)) {
+-		pr_err("%s: bad qos param!\n", __func__);
+-		return -EINVAL;
+-	}
+-	c = qos->constraints;
+-	if (IS_ERR_OR_NULL(c)) {
+-		pr_err("%s: Bad constraints on qos?\n", __func__);
+-		return -EINVAL;
+-	}
+-
+-	/* Lock to ensure we have a snapshot */
+-	write_lock_irqsave(&exynos_pm_qos_lock, flags);
+-	if (plist_head_empty(&c->list)) {
+-		seq_puts(s, "Empty!\n");
+-		goto out;
+-	}
+-
+-	switch (c->type) {
+-	case EXYNOS_PM_QOS_MIN:
+-		type = "Minimum";
+-		break;
+-	case EXYNOS_PM_QOS_MAX:
+-		type = "Maximum";
+-		break;
+-	case EXYNOS_PM_QOS_SUM:
+-		type = "Sum";
+-		break;
+-	default:
+-		type = "Unknown";
+-	}
+-
+-	plist_for_each_entry(req, &c->list, node) {
+-		char *state = "Default";
+-
+-		if (req->node.prio != c->default_value) {
+-			active_reqs++;
+-			state = "Active";
+-		}
+-		tot_reqs++;
+-		seq_printf(s, "%d: %d: %s(%s:%d)\n", tot_reqs,
+-			   (req->node).prio, state,
+-			   req->func,
+-			   req->line);
+-	}
+-
+-	seq_printf(s, "Type=%s, Value=%d, Requests: active=%d / total=%d\n",
+-		   type, exynos_pm_qos_get_value(c), active_reqs, tot_reqs);
+-
+-out:
+-	write_unlock_irqrestore(&exynos_pm_qos_lock, flags);
+-	return 0;
+-}
+-
+-DEFINE_SHOW_ATTRIBUTE(exynos_pm_qos_debug);
+-
+ /**
+  * exynos_pm_qos_update_target - manages the constraints list and calls the notifiers
+  *  if needed
+@@ -773,8 +693,7 @@ int exynos_pm_qos_update_target(struct exynos_pm_qos_constraints *c, struct plis
+ 	int prev_value, curr_value, new_value;
+ 	int ret;
+ 
+-	read_lock_irqsave(&exynos_pm_qos_lock, flags);
+-	spin_lock(&c->lock);
++	spin_lock_irqsave(&c->lock, flags);
+ 	prev_value = exynos_pm_qos_get_value(c);
+ 	if (value == EXYNOS_PM_QOS_DEFAULT_VALUE)
+ 		new_value = c->default_value;
+@@ -805,8 +724,7 @@ int exynos_pm_qos_update_target(struct exynos_pm_qos_constraints *c, struct plis
+ 	curr_value = exynos_pm_qos_get_value(c);
+ 	exynos_pm_qos_set_value(c, curr_value);
+ 
+-	spin_unlock(&c->lock);
+-	read_unlock_irqrestore(&exynos_pm_qos_lock, flags);
++	spin_unlock_irqrestore(&c->lock, flags);
+ 
+ 	if (prev_value != curr_value) {
+ 		ret = 1;
+@@ -820,69 +738,6 @@ int exynos_pm_qos_update_target(struct exynos_pm_qos_constraints *c, struct plis
+ 	return ret;
+ }
+ 
+-/**
+- * exynos_pm_qos_flags_remove_req - Remove device PM QoS flags request.
+- * @pqf: Device PM QoS flags set to remove the request from.
+- * @req: Request to remove from the set.
+- */
+-static void exynos_pm_qos_flags_remove_req(struct exynos_pm_qos_flags *pqf,
+-					   struct exynos_pm_qos_flags_request *req)
+-{
+-	s32 val = 0;
+-
+-	list_del(&req->node);
+-	list_for_each_entry(req, &pqf->list, node)
+-		val |= req->flags;
+-
+-	pqf->effective_flags = val;
+-}
+-
+-/**
+- * exynos_pm_qos_update_flags - Update a set of PM QoS flags.
+- * @pqf: Set of flags to update.
+- * @req: Request to add to the set, to modify, or to remove from the set.
+- * @action: Action to take on the set.
+- * @val: Value of the request to add or modify.
+- *
+- * Update the given set of PM QoS flags and call notifiers if the aggregate
+- * value has changed.  Returns 1 if the aggregate constraint value has changed,
+- * 0 otherwise.
+- */
+-bool exynos_pm_qos_update_flags(struct exynos_pm_qos_flags *pqf,
+-				struct exynos_pm_qos_flags_request *req,
+-				enum exynos_pm_qos_req_action action, s32 val)
+-{
+-	unsigned long irqflags;
+-	s32 prev_value, curr_value;
+-
+-	read_lock_irqsave(&exynos_pm_qos_lock, irqflags);
+-
+-	prev_value = list_empty(&pqf->list) ? 0 : pqf->effective_flags;
+-
+-	switch (action) {
+-	case EXYNOS_PM_QOS_REMOVE_REQ:
+-		exynos_pm_qos_flags_remove_req(pqf, req);
+-		break;
+-	case EXYNOS_PM_QOS_UPDATE_REQ:
+-		exynos_pm_qos_flags_remove_req(pqf, req);
+-		fallthrough;
+-	case EXYNOS_PM_QOS_ADD_REQ:
+-		req->flags = val;
+-		INIT_LIST_HEAD(&req->node);
+-		list_add_tail(&req->node, &pqf->list);
+-		pqf->effective_flags |= val;
+-		break;
+-	default:
+-		break;
+-	}
+-
+-	curr_value = list_empty(&pqf->list) ? 0 : pqf->effective_flags;
+-
+-	read_unlock_irqrestore(&exynos_pm_qos_lock, irqflags);
+-
+-	return prev_value != curr_value;
+-}
+-
+ /**
+  * exynos_pm_qos_request - returns current system wide qos expectation
+  * @exynos_pm_qos_class: identification of which qos value is requested
+@@ -1147,20 +1002,8 @@ EXPORT_SYMBOL_GPL(exynos_pm_qos_remove_notifier);
+ 
+ static int exynos_pm_qos_power_init(void)
+ {
+-	int ret = 0;
+-	int i;
+-	struct dentry *d;
+-
+ 	BUILD_BUG_ON(ARRAY_SIZE(exynos_pm_qos_array) != EXYNOS_PM_QOS_NUM_CLASSES);
+ 
+-	d = debugfs_create_dir("exynos_pm_qos", NULL);
+-
+-	for (i = PM_QOS_CLUSTER0_FREQ_MIN; i < EXYNOS_PM_QOS_NUM_CLASSES; i++) {
+-		debugfs_create_file(exynos_pm_qos_array[i]->name, 0444, d,
+-				    (void *)exynos_pm_qos_array[i],
+-				    &exynos_pm_qos_debug_fops);
+-	}
+-
+ 	if (!async_vote_wq)
+ 		async_vote_wq = alloc_workqueue("async_vote_wq",
+ 						WQ_FREEZABLE | WQ_UNBOUND,
+@@ -1170,7 +1013,7 @@ static int exynos_pm_qos_power_init(void)
+ 		pr_err("%s: Couldn't create async_vote_wq workqueue!\n", __func__);
+ 	}
+ 
+-	return ret;
++	return 0;
+ }
+ late_initcall(exynos_pm_qos_power_init);
+ 
+diff --git a/private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c b/private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
+index a221053..c870d8a 100644
+--- a/private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
++++ b/private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
+@@ -2383,6 +2383,11 @@ void rvh_check_preempt_wakeup_pixel_mod(void *data, struct rq *rq, struct task_s
+ 
+ }
+ 
++static inline unsigned long task_runnable(struct task_struct *p)
++{
++	return READ_ONCE(p->se.avg.runnable_avg);
++}
++
+ void rvh_util_est_update_pixel_mod(void *data, struct cfs_rq *cfs_rq, struct task_struct *p,
+ 				    bool task_sleep, int *ret)
+ {
+@@ -2463,6 +2468,13 @@ void rvh_util_est_update_pixel_mod(void *data, struct cfs_rq *cfs_rq, struct tas
+ 			return;
+ 	}
+ 
++	/*
++	 * To avoid underestimate of task utilization, skip updates of EWMA if
++	 * we cannot grant that thread got all CPU time it wanted.
++	 */
++	if ((ue.enqueued + UTIL_EST_MARGIN) < task_runnable(p))
++		goto done;
++
+ 	/*
+ 	 * Update Task's estimated utilization
+ 	 *
+diff --git a/private/google-modules/soc/gs/include/soc/google/exynos_pm_qos.h b/private/google-modules/soc/gs/include/soc/google/exynos_pm_qos.h
+index 209e2e5..efe3ce9 100644
+--- a/private/google-modules/soc/gs/include/soc/google/exynos_pm_qos.h
++++ b/private/google-modules/soc/gs/include/soc/google/exynos_pm_qos.h
+@@ -45,13 +45,6 @@ enum {
+ 	EXYNOS_PM_QOS_NUM_CLASSES,
+ };
+ 
+-enum exynos_pm_qos_flags_status {
+-	EXYNOS_PM_QOS_FLAGS_UNDEFINED = -1,
+-	EXYNOS_PM_QOS_FLAGS_NONE,
+-	EXYNOS_PM_QOS_FLAGS_SOME,
+-	EXYNOS_PM_QOS_FLAGS_ALL,
+-};
+-
+ #define EXYNOS_PM_QOS_DEFAULT_VALUE	(-1)
+ 
+ #define PM_QOS_DEVICE_THROUGHPUT_DEFAULT_VALUE	0
+@@ -97,11 +90,6 @@ struct exynos_pm_qos_request {
+ 	struct exynos_pm_asynchronous_vote async_vote;
+ };
+ 
+-struct exynos_pm_qos_flags_request {
+-	struct list_head node;
+-	s32 flags;	/* Do not change to 64 bit */
+-};
+-
+ enum exynos_pm_qos_type {
+ 	EXYNOS_PM_QOS_UNINITIALIZED,
+ 	EXYNOS_PM_QOS_MAX,		/* return the largest value */
+@@ -111,8 +99,8 @@ enum exynos_pm_qos_type {
+ 
+ /*
+  * Note: The lockless read path depends on the CPU accessing target_value
+- * or effective_flags atomically.  Atomic access is only guaranteed on all CPU
+- * types linux supports for 32 bit quantites
++ * atomically.  Atomic access is only guaranteed on all CPU types linux supports
++ * for 32 bit quantites
+  */
+ struct exynos_pm_qos_constraints {
+ 	struct plist_head list;
+@@ -124,11 +112,6 @@ struct exynos_pm_qos_constraints {
+ 	spinlock_t lock;	/* protect plist */
+ };
+ 
+-struct exynos_pm_qos_flags {
+-	struct list_head list;
+-	s32 effective_flags;	/* Do not change to 64 bit */
+-};
+-
+ /* Action requested to exynos_pm_qos_update_target */
+ enum exynos_pm_qos_req_action {
+ 	EXYNOS_PM_QOS_ADD_REQ,		/* Add a new request */
+@@ -142,9 +125,6 @@ enum exynos_pm_qos_req_action {
+ 
+ int exynos_pm_qos_update_target(struct exynos_pm_qos_constraints *c, struct plist_node *node,
+ 				enum exynos_pm_qos_req_action action, int value);
+-bool exynos_pm_qos_update_flags(struct exynos_pm_qos_flags *pqf,
+-				struct exynos_pm_qos_flags_request *req,
+-				enum exynos_pm_qos_req_action action, s32 val);
+ void exynos_pm_qos_add_request_trace(const char *func, unsigned int line,
+ 				     struct exynos_pm_qos_request *req,
+ 				     int exynos_pm_qos_class,
+-- 
+2.56.1
+

@@ -1,0 +1,372 @@
+From a4b5f5861c0d120a07fc64913ee502f0bc433f5d Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sun, 27 Dec 2026 03:49:04 +0000
+Subject: [PATCH] display, gpu: disable debug IRQs, busy-wait, Gator tracing,
+ and improve DVFS accuracy
+
+- exynos_drm_dpp: gate DMA/DPP/CGC debug IRQs and their pdev locals behind
+  CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS (fixes W=1 -Werror unused-but-set-variable).
+- cal_9855/cal_9865 dqe_reg: replace readl_poll_timeout_atomic() with sleeping
+  readl_poll_timeout() for CGC DMA completion.
+- exynos_drm_decon: sleep in TASK_IDLE via usleep_idle_range() and
+  wait_for_completion_idle_timeout() so frequency-invariant frame waits do not
+  inflate loadavg.
+- mali_kbase: sample monotonic timestamp inside kbase_ipa_control_query() under
+  hwaccess_lock for accurate GPU DVFS utilization, and default
+  CONFIG_MALI_GATOR_SUPPORT off (leaving pixel_gpu_dvfs_metrics untouched as
+  GrapheneOS 17-qpr2 already uses task_uid(current->group_leader)).
+---
+ .../display/samsung/cal_9855/dqe_reg.c        |  4 +--
+ .../display/samsung/cal_9865/dqe_reg.c        |  4 +--
+ .../display/samsung/exynos_drm_decon.c        |  4 +--
+ .../display/samsung/exynos_drm_dpp.c          | 26 ++++++++++++++++---
+ private/google-modules/gpu/mali_kbase/Kconfig |  2 +-
+ .../google-modules/gpu/mali_kbase/Makefile    |  2 +-
+ .../backend/gpu/mali_kbase_pm_metrics.c       | 10 +------
+ .../ipa_control/mali_kbase_csf_ipa_control.c  | 11 ++++++--
+ .../ipa_control/mali_kbase_csf_ipa_control.h  |  3 ++-
+ .../mali_kbase_ipa_counter_common_csf.c       |  6 ++---
+ .../gpu/mali_kbase/mali_linux_trace.h         |  2 --
+ 11 files changed, 44 insertions(+), 30 deletions(-)
+
+diff --git a/private/google-modules/display/samsung/cal_9855/dqe_reg.c b/private/google-modules/display/samsung/cal_9855/dqe_reg.c
+index 411f390..4faa0be 100644
+--- a/private/google-modules/display/samsung/cal_9855/dqe_reg.c
++++ b/private/google-modules/display/samsung/cal_9855/dqe_reg.c
+@@ -38,9 +38,9 @@ int dqe_reg_wait_cgc_dma_done_internal(u32 id, unsigned long timeout_us)
+ 	u32 val;
+ 	int ret;
+ 
+-	ret = readl_poll_timeout_atomic(dqe_regs_desc(id)->regs +
++	ret = readl_poll_timeout(dqe_regs_desc(id)->regs +
+ 			cgc_offset(regs_dqe[id].version) + DQE_CGC_CON, val,
+-			!(val & CGC_COEF_DMA_REQ), 2, timeout_us);
++			!(val & CGC_COEF_DMA_REQ), 4, timeout_us);
+ 	if (ret) {
+ 		cal_log_err(id, "timeout of CGC COEF DMA request (0x%x)\n",
+ 				!(val & CGC_COEF_DMA_REQ));
+diff --git a/private/google-modules/display/samsung/cal_9865/dqe_reg.c b/private/google-modules/display/samsung/cal_9865/dqe_reg.c
+index e9fd43a..3c0dbf2 100644
+--- a/private/google-modules/display/samsung/cal_9865/dqe_reg.c
++++ b/private/google-modules/display/samsung/cal_9865/dqe_reg.c
+@@ -889,9 +889,9 @@ int dqe_reg_wait_cgc_dma_done_internal(u32 dqe_id, unsigned long timeout_us)
+ 	u32 val;
+ 	int ret;
+ 
+-	ret = readl_poll_timeout_atomic(dqe_cgc_regs_desc(dqe_id)->regs +
++	ret = readl_poll_timeout(dqe_cgc_regs_desc(dqe_id)->regs +
+ 			DQE_CGC_CON, val,
+-			!(val & CGC_COEF_DMA_REQ), 2, timeout_us);
++			!(val & CGC_COEF_DMA_REQ), 4, timeout_us);
+ 	if (ret) {
+ 		cal_log_err(dqe_id, "timeout of CGC COEF DMA request (0x%x)\n",
+ 				!(val & CGC_COEF_DMA_REQ));
+diff --git a/private/google-modules/display/samsung/exynos_drm_decon.c b/private/google-modules/display/samsung/exynos_drm_decon.c
+index 9819ffd..ede6dd5 100644
+--- a/private/google-modules/display/samsung/exynos_drm_decon.c
++++ b/private/google-modules/display/samsung/exynos_drm_decon.c
+@@ -1072,7 +1072,7 @@ static void decon_wait_earliest_process_time(
+ 		}
+ 		DPU_ATRACE_BEGIN("wait for earliest present time (vsync:%d, delay %dus)", te_freq,
+ 				 delay_until_process);
+-		usleep_range(delay_until_process, delay_until_process + 10);
++		usleep_idle_range(delay_until_process, delay_until_process + 10);
+ 		DPU_ATRACE_END("wait for earliest process time");
+ 
+ 		if (ktime_to_us(ktime_sub(expected_present_time, ktime_get())) <
+@@ -1829,7 +1829,7 @@ static void decon_wait_for_flip_done(struct exynos_drm_crtc *crtc,
+ 	if (old_crtc_state->active)
+ 		fps = min(fps, drm_mode_vrefresh(&old_crtc_state->mode));
+ 
+-	if (!wait_for_completion_timeout(&commit->flip_done, fps_timeout(fps))) {
++	if (!wait_for_completion_idle_timeout(&commit->flip_done, fps_timeout(fps))) {
+ 		unsigned long flags;
+ 		bool fs_irq_pending;
+ 
+diff --git a/private/google-modules/display/samsung/exynos_drm_dpp.c b/private/google-modules/display/samsung/exynos_drm_dpp.c
+index 793241a..6373f5b 100644
+--- a/private/google-modules/display/samsung/exynos_drm_dpp.c
++++ b/private/google-modules/display/samsung/exynos_drm_dpp.c
+@@ -626,8 +626,9 @@ static void __dpp_enable(struct dpp_device *dpp)
+ 	dpp_reg_init(dpp->id, dpp->attr);
+ 
+ 	dpp->state = DPP_STATE_ON;
+-	enable_irq(dpp->dma_irq);
+-	if (test_bit(DPP_ATTR_DPP, &dpp->attr))
++	if (dpp->dma_irq)
++		enable_irq(dpp->dma_irq);
++	if (dpp->dpp_irq)
+ 		enable_irq(dpp->dpp_irq);
+ 
+ 	dpp_debug(dpp, "enabled\n");
+@@ -774,9 +775,10 @@ static void __dpp_disable(struct dpp_device *dpp)
+ 		hdr_reg_set_tm(dpp->id, NULL);
+ 	}
+ 
+-	if (test_bit(DPP_ATTR_DPP, &dpp->attr))
++	if (dpp->dpp_irq)
+ 		disable_irq_nosync(dpp->dpp_irq);
+-	disable_irq_nosync(dpp->dma_irq);
++	if (dpp->dma_irq)
++		disable_irq_nosync(dpp->dma_irq);
+ 
+ 	dpp_reg_deinit(dpp->id, false, dpp->attr);
+ 
+@@ -1254,6 +1256,7 @@ fail:
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS
+ static irqreturn_t dpp_irq_handler(int irq, void *priv)
+ {
+ 	struct dpp_device *dpp = priv;
+@@ -1364,16 +1367,21 @@ static irqreturn_t cgc_irq_handler(int irq, void *priv)
+ 	spin_unlock(&dma->dma_slock);
+ 	return IRQ_HANDLED;
+ }
++#endif
+ 
+ static int dpp_init_resources(struct dpp_device *dpp)
+ {
+ 	struct resource res;
+ 	struct device *dev = dpp->dev;
+ 	struct device_node *np = dev->of_node;
++#ifdef CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS
+ 	struct platform_device *pdev;
++#endif
+ 	int i, ret = 0;
+ 
++#ifdef CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS
+ 	pdev = container_of(dev, struct platform_device, dev);
++#endif
+ 
+ 	i = of_property_match_string(np, "reg-names", "dma");
+ 	if (of_address_to_resource(np, i, &res)) {
+@@ -1387,6 +1395,7 @@ static int dpp_init_resources(struct dpp_device *dpp)
+ 	}
+ 	dpp_regs_desc_init(dpp->regs.dma_base_regs, res.start, "dma", REGS_DMA, dpp->id);
+ 
++#ifdef CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS
+ 	dpp->dma_irq = of_irq_get_byname(np, "dma");
+ 	dpp_info(dpp, "dma irq no = %d\n", dpp->dma_irq);
+ 	ret = devm_request_irq(dev, dpp->dma_irq, dma_irq_handler, 0,
+@@ -1396,6 +1405,7 @@ static int dpp_init_resources(struct dpp_device *dpp)
+ 		return -EINVAL;
+ 	}
+ 	disable_irq(dpp->dma_irq);
++#endif
+ 
+ 	if (test_bit(DPP_ATTR_DPP, &dpp->attr)) {
+ 		i = of_property_match_string(np, "reg-names", "dpp");
+@@ -1411,6 +1421,7 @@ static int dpp_init_resources(struct dpp_device *dpp)
+ 		dpp_regs_desc_init(dpp->regs.dpp_base_regs, res.start, "dpp", REGS_DPP,
+ 				dpp->id);
+ 
++#ifdef CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS
+ 		dpp->dpp_irq = of_irq_get_byname(np, "dpp");
+ 		dpp_info(dpp, "dpp irq no = %d\n", dpp->dpp_irq);
+ 		ret = devm_request_irq(dev, dpp->dpp_irq, dpp_irq_handler, 0,
+@@ -1420,6 +1431,7 @@ static int dpp_init_resources(struct dpp_device *dpp)
+ 			return -EINVAL;
+ 		}
+ 		disable_irq(dpp->dpp_irq);
++#endif
+ 	}
+ 
+ 	if (test_bit(DPP_ATTR_SCL_COEF, &dpp->attr)) {
+@@ -1491,11 +1503,15 @@ struct exynos_dma *exynos_cgc_dma_register(struct decon_device *decon)
+ 	struct device *dev = decon->dev;
+ 	struct device_node *np = dev->of_node;
+ 	struct exynos_dma *dma;
++#ifdef CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS
+ 	struct platform_device *pdev;
++#endif
+ 	int i, ret = 0;
+ 	struct resource res;
+ 
++#ifdef CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS
+ 	pdev = container_of(dev, struct platform_device, dev);
++#endif
+ 
+ 	i = of_property_match_string(np, "reg-names", "cgc-dma");
+ 	if (i < 0) {
+@@ -1527,6 +1543,7 @@ struct exynos_dma *exynos_cgc_dma_register(struct decon_device *decon)
+ 	dpp_regs_desc_init(dma->regs, res.start, "cgc-dma", REGS_DMA, dma->id);
+ 
+ 	spin_lock_init(&dma->dma_slock);
++#ifdef CONFIG_DRM_SAMSUNG_ENABLE_DEBUG_IRQS
+ 	dma->dma_irq = of_irq_get_byname(np, "cgc-dma");
+ 	ret = devm_request_irq(dev, dma->dma_irq, cgc_irq_handler, 0,
+ 			pdev->name, decon);
+@@ -1534,6 +1551,7 @@ struct exynos_dma *exynos_cgc_dma_register(struct decon_device *decon)
+ 		pr_err("failed to install CGC DMA irq\n");
+ 		return NULL;
+ 	}
++#endif
+ 
+ 	pr_debug("cgc-dma is supported\n");
+ 
+diff --git a/private/google-modules/gpu/mali_kbase/Kconfig b/private/google-modules/gpu/mali_kbase/Kconfig
+index 1c2769e..a046297 100644
+--- a/private/google-modules/gpu/mali_kbase/Kconfig
++++ b/private/google-modules/gpu/mali_kbase/Kconfig
+@@ -107,7 +107,7 @@ config MALI_MIDGARD_DVFS
+ config MALI_GATOR_SUPPORT
+ 	bool "Enable Streamline tracing support"
+ 	depends on MALI_MIDGARD
+-	default y
++	default n
+ 	help
+ 	  Enables kbase tracing used by the Arm Streamline Performance Analyzer.
+ 	  The tracepoints are used to derive GPU activity charts in Streamline.
+diff --git a/private/google-modules/gpu/mali_kbase/Makefile b/private/google-modules/gpu/mali_kbase/Makefile
+index cb8f94d..33fee2d 100644
+--- a/private/google-modules/gpu/mali_kbase/Makefile
++++ b/private/google-modules/gpu/mali_kbase/Makefile
+@@ -60,7 +60,7 @@ ifeq ($(MALI_KCONFIG_EXT_PREFIX),)
+     ifeq ($(CONFIG_MALI_MIDGARD),m)
+         CONFIG_MALI_PLATFORM_NAME ?= "devicetree"
+         CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD ?= y
+-        CONFIG_MALI_GATOR_SUPPORT ?= y
++        CONFIG_MALI_GATOR_SUPPORT ?= n
+         CONFIG_MALI_KUTF_PTM_TESTS ?= n
+ 
+ 
+diff --git a/private/google-modules/gpu/mali_kbase/backend/gpu/mali_kbase_pm_metrics.c b/private/google-modules/gpu/mali_kbase/backend/gpu/mali_kbase_pm_metrics.c
+index 43f0a89..80cb329 100644
+--- a/private/google-modules/gpu/mali_kbase/backend/gpu/mali_kbase_pm_metrics.c
++++ b/private/google-modules/gpu/mali_kbase/backend/gpu/mali_kbase_pm_metrics.c
+@@ -199,18 +199,10 @@ static bool kbase_pm_get_dvfs_utilisation_calc(struct kbase_device *kbdev)
+ 	 */
+ 	err = kbase_ipa_control_query(
+ 		kbdev, kbdev->pm.backend.metrics.ipa_control_client, counters,
+-		IPA_NUM_PERF_COUNTERS, &protected_time);
++		IPA_NUM_PERF_COUNTERS, &protected_time, &now);
+ 	gpu_iter_active_counter = counters[0];
+ 	mcu_active_counter = counters[1];
+ 
+-	/* Read the timestamp after reading the GPU_UTIL counter value.
+-	 * This ensures the time gap between the 2 reads is consistent for
+-	 * a meaningful comparison between the increment of GPU_UTIL and
+-	 * elapsed time. The lock taken inside kbase_ipa_control_query()
+-	 * function can cause lot of variation.
+-	 */
+-	now = ktime_get_raw();
+-
+ 	if (err) {
+ 		dev_err(kbdev->dev,
+ 			"Failed to query the increment of GPU_UTIL counter: err=%d",
+diff --git a/private/google-modules/gpu/mali_kbase/csf/ipa_control/mali_kbase_csf_ipa_control.c b/private/google-modules/gpu/mali_kbase/csf/ipa_control/mali_kbase_csf_ipa_control.c
+index 5044f19..175a962 100644
+--- a/private/google-modules/gpu/mali_kbase/csf/ipa_control/mali_kbase_csf_ipa_control.c
++++ b/private/google-modules/gpu/mali_kbase/csf/ipa_control/mali_kbase_csf_ipa_control.c
+@@ -741,7 +741,7 @@ exit:
+ KBASE_EXPORT_TEST_API(kbase_ipa_control_unregister);
+ 
+ int kbase_ipa_control_query(struct kbase_device *kbdev, const void *client, u64 *values,
+-			    size_t num_values, u64 *protected_time)
++			    size_t num_values, u64 *protected_time, ktime_t *now)
+ {
+ 	struct kbase_ipa_control *ipa_ctrl;
+ 	struct kbase_ipa_control_session *session;
+@@ -774,6 +774,9 @@ int kbase_ipa_control_query(struct kbase_device *kbdev, const void *client, u64
+ 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+ 	gpu_ready = kbdev->pm.backend.gpu_ready;
+ 
++	/* Really disable IRQs on RT to ensure precise timing info */
++	if (IS_ENABLED(CONFIG_PREEMPT_RT))
++		local_irq_save(flags);
+ 	for (i = 0; i < session->num_prfcnts; i++) {
+ 		struct kbase_ipa_control_prfcnt *prfcnt = &session->prfcnts[i];
+ 
+@@ -783,8 +786,10 @@ int kbase_ipa_control_query(struct kbase_device *kbdev, const void *client, u64
+ 		prfcnt->accumulated_diff = 0;
+ 	}
+ 
++	if (now)
++		*now = ktime_get_raw();
+ 	if (protected_time) {
+-		u64 time_now = ktime_get_raw_ns();
++		u64 time_now = now ? ktime_to_ns(*now) : ktime_get_raw_ns();
+ 
+ 		/* This is the amount of protected-mode time spent prior to
+ 		 * the current protm period.
+@@ -799,6 +804,8 @@ int kbase_ipa_control_query(struct kbase_device *kbdev, const void *client, u64
+ 		session->protm_time = 0;
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_PREEMPT_RT))
++		local_irq_restore(flags);
+ 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+ 
+ 	for (i = session->num_prfcnts; i < num_values; i++)
+diff --git a/private/google-modules/gpu/mali_kbase/csf/ipa_control/mali_kbase_csf_ipa_control.h b/private/google-modules/gpu/mali_kbase/csf/ipa_control/mali_kbase_csf_ipa_control.h
+index 0d1fe66..b287ea7 100644
+--- a/private/google-modules/gpu/mali_kbase/csf/ipa_control/mali_kbase_csf_ipa_control.h
++++ b/private/google-modules/gpu/mali_kbase/csf/ipa_control/mali_kbase_csf_ipa_control.h
+@@ -137,6 +137,7 @@ int kbase_ipa_control_unregister(struct kbase_device *kbdev, const void *client)
+  * @protected_time: Time spent in protected mode since last query,
+  *                  expressed in nanoseconds. This pointer may be NULL if the
+  *                  client doesn't want to know about this.
++ * @now:            The current monotonic time (ktime_get_raw()).
+  *
+  * A client that has already opened a session by registering itself to read
+  * some performance counters may use this function to query the values of
+@@ -153,7 +154,7 @@ int kbase_ipa_control_unregister(struct kbase_device *kbdev, const void *client)
+  * Return: 0 on success, negative -errno on error
+  */
+ int kbase_ipa_control_query(struct kbase_device *kbdev, const void *client, u64 *values,
+-			    size_t num_values, u64 *protected_time);
++			    size_t num_values, u64 *protected_time, ktime_t *now);
+ 
+ /**
+  * kbase_ipa_control_handle_gpu_power_on - Handle the GPU power on event
+diff --git a/private/google-modules/gpu/mali_kbase/ipa/backend/mali_kbase_ipa_counter_common_csf.c b/private/google-modules/gpu/mali_kbase/ipa/backend/mali_kbase_ipa_counter_common_csf.c
+index f8f955d..bf8c6ff 100644
+--- a/private/google-modules/gpu/mali_kbase/ipa/backend/mali_kbase_ipa_counter_common_csf.c
++++ b/private/google-modules/gpu/mali_kbase/ipa/backend/mali_kbase_ipa_counter_common_csf.c
+@@ -275,11 +275,9 @@ int kbase_ipa_counter_dynamic_coeff(struct kbase_ipa_model *model, u32 *coeffp)
+ 	 * switch to the simple power model.
+ 	 */
+ 	ret = kbase_ipa_control_query(kbdev, model_data->ipa_control_client, cnt_values_p,
+-				      num_counters, NULL);
++				      num_counters, NULL, &now);
+ 	if (WARN_ON(ret))
+ 		return ret;
+-
+-	now = ktime_get_raw();
+ 	diff = ktime_sub(now, kbdev->ipa.last_sample_time);
+ 	diff_ms = ktime_to_ms(diff);
+ 
+@@ -354,7 +352,7 @@ void kbase_ipa_counter_reset_data(struct kbase_ipa_model *model)
+ 	lockdep_assert_held(&model->kbdev->ipa.lock);
+ 
+ 	ret = kbase_ipa_control_query(model->kbdev, model_data->ipa_control_client, cnt_values_p,
+-				      num_counters, NULL);
++				      num_counters, NULL, NULL);
+ 	WARN_ON(ret);
+ }
+ 
+diff --git a/private/google-modules/gpu/mali_kbase/mali_linux_trace.h b/private/google-modules/gpu/mali_kbase/mali_linux_trace.h
+index 09e5ee5..8701b77 100644
+--- a/private/google-modules/gpu/mali_kbase/mali_linux_trace.h
++++ b/private/google-modules/gpu/mali_kbase/mali_linux_trace.h
+@@ -27,7 +27,6 @@
+ 
+ #include <linux/tracepoint.h>
+ 
+-#if defined(CONFIG_MALI_GATOR_SUPPORT)
+ #define MALI_JOB_SLOTS_EVENT_CHANGED
+ 
+ /*
+@@ -126,7 +125,6 @@ TRACE_EVENT(mali_total_alloc_pages_change, TP_PROTO(u32 gpu_id, s64 event_id),
+ 	    TP_STRUCT__entry(__field(u32, gpu_id) __field(s64, event_id)),
+ 	    TP_fast_assign(__entry->gpu_id = gpu_id; __entry->event_id = event_id;),
+ 	    TP_printk("gpu=%u event=%lld", __entry->gpu_id, __entry->event_id));
+-#endif /* CONFIG_MALI_GATOR_SUPPORT */
+ 
+ /*
+  * MMU subsystem tracepoints
+-- 
+2.56.1
+

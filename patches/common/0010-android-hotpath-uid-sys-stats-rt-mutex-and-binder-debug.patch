@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Mon, 28 Dec 2026 23:15:49 +0000
+Subject: [PATCH] android: uid_sys_stats, binder: cut hot-path lock and debug
+ overhead
+
+- Convert uid_sys_stats uid_lock[] from spinlock_t to static struct rt_mutex
+  so BatteryStats/storaged scans stay preemptible without priority inversion
+  (Sultan 0758c3f1ec).
+- Stub out binder_debug() and binder_user_error() logging when DEBUG is not
+  defined while preserving binder_stop_on_user_error state updates
+  (Sultan a5b967985d).
+---
+ drivers/android/binder.c     | 14 ++++++++++++++
+ drivers/misc/uid_sys_stats.c | 16 ++++++++--------
+ 2 files changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 646d9df..218ab94 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -137,6 +137,7 @@ static int binder_set_stop_on_user_error(const char *val,
+ module_param_call(stop_on_user_error, binder_set_stop_on_user_error,
+ 	param_get_int, &binder_stop_on_user_error, 0644);
+ 
++#ifdef DEBUG
+ static __printf(2, 3) void binder_debug(int mask, const char *format, ...)
+ {
+ 	struct va_format vaf;
+@@ -150,10 +151,16 @@ static __printf(2, 3) void binder_debug(int mask, const char *format, ...)
+ 		va_end(args);
+ 	}
+ }
++#else
++static inline void binder_debug(int mask, const char *format, ...)
++{
++}
++#endif
+ 
+ #define binder_txn_error(x...) \
+ 	binder_debug(BINDER_DEBUG_FAILED_TRANSACTION, x)
+ 
++#ifdef DEBUG
+ static __printf(1, 2) void binder_user_error(const char *format, ...)
+ {
+ 	struct va_format vaf;
+@@ -170,6 +177,13 @@ static __printf(1, 2) void binder_user_error(const char *format, ...)
+ 	if (binder_stop_on_user_error)
+ 		binder_stop_on_user_error = 2;
+ }
++#else
++static inline void binder_user_error(const char *format, ...)
++{
++	if (binder_stop_on_user_error)
++		binder_stop_on_user_error = 2;
++}
++#endif
+ 
+ #define binder_set_extended_error(ee, _id, _command, _param) \
+ 	do { \
+diff --git a/drivers/misc/uid_sys_stats.c b/drivers/misc/uid_sys_stats.c
+index e2d29ac..8b71d54 100644
+--- a/drivers/misc/uid_sys_stats.c
++++ b/drivers/misc/uid_sys_stats.c
+@@ -23,11 +23,11 @@
+ #include <linux/mm.h>
+ #include <linux/proc_fs.h>
+ #include <linux/profile.h>
++#include <linux/rtmutex.h>
+ #include <linux/sched/cputime.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+-#include <linux/spinlock_types.h>
+ 
+ #define UID_HASH_BITS	10
+ #define UID_HASH_NUMS	(1 << UID_HASH_BITS)
+@@ -35,7 +35,7 @@ DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
+ /*
+  * uid_lock[bkt] ensure consistency of hash_table[bkt]
+  */
+-spinlock_t uid_lock[UID_HASH_NUMS];
++static struct rt_mutex uid_lock[UID_HASH_NUMS];
+ 
+ static struct proc_dir_entry *cpu_parent;
+ static struct proc_dir_entry *io_parent;
+@@ -75,28 +75,28 @@ struct uid_entry {
+ 
+ static inline int trylock_uid(uid_t uid)
+ {
+-	return spin_trylock(
++	return rt_mutex_trylock(
+ 		&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
+ }
+ 
+ static inline void lock_uid(uid_t uid)
+ {
+-	spin_lock(&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
++	rt_mutex_lock(&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
+ }
+ 
+ static inline void unlock_uid(uid_t uid)
+ {
+-	spin_unlock(&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
++	rt_mutex_unlock(&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
+ }
+ 
+ static inline void lock_uid_by_bkt(u32 bkt)
+ {
+-	spin_lock(&uid_lock[bkt]);
++	rt_mutex_lock(&uid_lock[bkt]);
+ }
+ 
+ static inline void unlock_uid_by_bkt(u32 bkt)
+ {
+-	spin_unlock(&uid_lock[bkt]);
++	rt_mutex_unlock(&uid_lock[bkt]);
+ }
+ 
+ static u64 compute_write_bytes(struct task_io_accounting *ioac)
+@@ -530,7 +530,7 @@ static void init_hash_table_and_lock(void)
+ 
+ 	hash_init(hash_table);
+ 	for (i = 0; i < UID_HASH_NUMS; i++)
+-		spin_lock_init(&uid_lock[i]);
++		rt_mutex_init(&uid_lock[i]);
+ }
+ 
+ static int __init proc_uid_sys_stats_init(void)
+-- 
+2.56.1
+

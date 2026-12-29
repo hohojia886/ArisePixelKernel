@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Mon, 28 Dec 2026 23:20:46 +0000
+Subject: [PATCH] lwis: i2c: avoid dynamic allocation for small register writes
+
+Use an 8-byte stack buffer in i2c_write() when msg_bytes <= 8 (Sultan
+5a12619879). Both i2c-exynos5 and i2c-acpm are pure PIO (no DMA on
+i2c_msg.buf), keeping CONFIG_VMAP_STACK=y safe.
+---
+ private/google-modules/lwis/lwis_i2c.c | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/private/google-modules/lwis/lwis_i2c.c b/private/google-modules/lwis/lwis_i2c.c
+index db832e6..7be3b8c 100644
+--- a/private/google-modules/lwis/lwis_i2c.c
++++ b/private/google-modules/lwis/lwis_i2c.c
+@@ -15,6 +15,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ 
+@@ -202,6 +203,7 @@ error_rbuf_alloc:
+ static int i2c_write(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t value)
+ {
+ 	int ret;
++	u8 buf_onstack[SZ_8] __aligned(sizeof(long));
+ 	u8 *buf;
+ 	struct i2c_client *client;
+ 	struct i2c_msg msg;
+@@ -237,9 +239,13 @@ static int i2c_write(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t valu
+ 	}
+ 
+ 	msg_bytes = offset_bytes + value_bytes;
+-	buf = kmalloc(msg_bytes, GFP_KERNEL);
+-	if (!buf)
+-		return -ENOMEM;
++	if (msg_bytes <= sizeof(buf_onstack)) {
++		buf = buf_onstack;
++	} else {
++		buf = kmalloc(msg_bytes, GFP_KERNEL);
++		if (!buf)
++			return -ENOMEM;
++	}
+ 
+ 	msg.addr = client->addr;
+ 	msg.flags = 0;
+@@ -254,7 +260,8 @@ static int i2c_write(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t valu
+ 			offset, value, ret);
+ 	}
+ 
+-	kfree(buf);
++	if (buf != buf_onstack)
++		kfree(buf);
+ 
+ 	return ret;
+ }
+-- 
+2.56.1
+

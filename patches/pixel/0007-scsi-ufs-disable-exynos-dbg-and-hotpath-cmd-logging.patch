@@ -1,0 +1,165 @@
+From 62ce8579893ac706a9caf19cdcb1065645046e47 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sun, 27 Dec 2026 03:05:32 +0000
+Subject: [PATCH] scsi: ufs: disable exynos-dbg and hot-path command logging
+ overhead
+
+- Drop ufs-exynos-dbg.o from ufs/Kbuild with inline stubs in ufs-exynos-gs.h.
+- Guard command logging and per-I/O stats collection behind ENABLE_UFS_STATS
+  in ufs-pixel.c and initialize update_sysfs_work in pixel_ufs_init().
+---
+ .../google-modules/soc/gs/drivers/ufs/Kbuild  |  2 +-
+ .../soc/gs/drivers/ufs/ufs-exynos-gs.h        | 18 ++++++
+ .../soc/gs/drivers/ufs/ufs-pixel.c            | 57 +++++++++++--------
+ 3 files changed, 51 insertions(+), 26 deletions(-)
+
+diff --git a/private/google-modules/soc/gs/drivers/ufs/Kbuild b/private/google-modules/soc/gs/drivers/ufs/Kbuild
+index b19acd7..0c176e2 100644
+--- a/private/google-modules/soc/gs/drivers/ufs/Kbuild
++++ b/private/google-modules/soc/gs/drivers/ufs/Kbuild
+@@ -2,7 +2,7 @@
+ # Pixel UFSHCD Makefile
+ 
+ obj-$(CONFIG_SCSI_UFS_EXYNOS_GS) += ufs-exynos-gs.o
+-ufs-exynos-gs-y += ufs-exynos.o ufs-exynos-crypto.o ufs-exynos-dbg.o ufs-pixel.o
++ufs-exynos-gs-y += ufs-exynos.o ufs-exynos-crypto.o ufs-pixel.o
+ ufs-exynos-gs-$(CONFIG_SCSI_UFS_CRYPTO_SW_KEYS_MODE) += ufs-exynos-swkeys.o
+ ufs-exynos-gs-$(CONFIG_SOC_GS101) += gs101/ufs-cal-if.o
+ ufs-exynos-gs-$(CONFIG_SOC_GS201) += gs201/ufs-cal-if.o
+diff --git a/private/google-modules/soc/gs/drivers/ufs/ufs-exynos-gs.h b/private/google-modules/soc/gs/drivers/ufs/ufs-exynos-gs.h
+index 1c62233..8eac1c4 100644
+--- a/private/google-modules/soc/gs/drivers/ufs/ufs-exynos-gs.h
++++ b/private/google-modules/soc/gs/drivers/ufs/ufs-exynos-gs.h
+@@ -153,10 +153,28 @@ static inline struct exynos_ufs *to_exynos_ufs(struct ufs_hba *hba)
+ 	return dev_get_platdata(hba->dev);
+ }
+ 
++#ifdef CONFIG_SCSI_UFS_EXYNOS_DBG
+ int exynos_ufs_init_dbg(struct ufs_vs_handle *handle, struct device *dev);
+ int exynos_ufs_dbg_set_lanes(struct ufs_vs_handle *handle,
+ 			     struct device *dev, u32 lane);
+ void exynos_ufs_dump_info(struct ufs_vs_handle *handle, struct device *dev);
++#else
++static inline
++int exynos_ufs_init_dbg(struct ufs_vs_handle *handle, struct device *dev)
++{
++	return 0;
++}
++static inline
++int exynos_ufs_dbg_set_lanes(struct ufs_vs_handle *handle,
++			     struct device *dev, u32 lane)
++{
++	return 0;
++}
++static inline
++void exynos_ufs_dump_info(struct ufs_vs_handle *handle, struct device *dev)
++{
++}
++#endif
+ void exynos_ufs_cmd_log_start(struct ufs_vs_handle *handle,
+ 			      struct ufs_hba *hba, struct scsi_cmnd *cmd);
+ void exynos_ufs_cmd_log_end(struct ufs_vs_handle *handle,
+diff --git a/private/google-modules/soc/gs/drivers/ufs/ufs-pixel.c b/private/google-modules/soc/gs/drivers/ufs/ufs-pixel.c
+index cccd608..d682c4b 100644
+--- a/private/google-modules/soc/gs/drivers/ufs/ufs-pixel.c
++++ b/private/google-modules/soc/gs/drivers/ufs/ufs-pixel.c
+@@ -739,9 +739,11 @@ static inline int ufshcd_get_rsp_upiu_result(struct utp_upiu_rsp *ucd_rsp_ptr)
+ static void pixel_ufs_compl_command(void *data, struct ufs_hba *hba,
+ 					struct ufshcd_lrb *lrbp)
+ {
+-	pixel_ufs_update_io_stats(hba, lrbp, false);
+-	pixel_ufs_update_req_stats(hba, lrbp);
+-	pixel_ufs_trace_upiu_cmd(hba, lrbp, false);
++	if (IS_ENABLED(ENABLE_UFS_STATS)) {
++		pixel_ufs_update_io_stats(hba, lrbp, false);
++		pixel_ufs_update_req_stats(hba, lrbp);
++		pixel_ufs_trace_upiu_cmd(hba, lrbp, false);
++	}
+ }
+ 
+ static void pixel_ufs_prepare_command(void *data, struct ufs_hba *hba,
+@@ -1956,7 +1958,7 @@ void pixel_print_cmd_log(struct ufs_hba *hba)
+ 	struct pixel_cmd_log_entry *entry = NULL;
+ 	int i;
+ 
+-	if (!ufs->enable_cmd_log)
++	if (!IS_ENABLED(ENABLE_UFS_STATS) || !ufs->enable_cmd_log)
+ 		return;
+ 
+ 	for (i = 1; i <= MAX_CMD_ENTRY_NUM; i++) {
+@@ -1982,6 +1984,8 @@ static void pixel_ufs_init(struct pixel_ufs *ufs)
+ 
+ 	/* init power event monitoring */
+ 	spin_lock_init(&ufs->power_event_lock);
++
++	INIT_WORK(&ufs->update_sysfs_work, pixel_ufs_update_sysfs_work);
+ }
+ 
+ int pixel_init(struct ufs_hba *hba, struct device *pdev,
+@@ -2010,39 +2014,42 @@ int pixel_init(struct ufs_hba *hba, struct device *pdev,
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = register_trace_android_vh_ufs_send_command(
+-				pixel_ufs_send_command, NULL);
+-	if (ret)
+-		return ret;
++	if (IS_ENABLED(ENABLE_UFS_STATS)) {
++		ret = register_trace_android_vh_ufs_send_command(
++					pixel_ufs_send_command, NULL);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = register_trace_android_vh_ufs_compl_command(
+ 				pixel_ufs_compl_command, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = register_trace_android_vh_ufs_send_uic_command(
+-				pixel_ufs_send_uic_command, NULL);
+-	if (ret)
+-		return ret;
+-
+-	ret = register_trace_android_vh_ufs_send_tm_command(
+-				pixel_ufs_send_tm_command, NULL);
+-	if (ret)
+-		return ret;
+-
+-	ret = register_trace_android_vh_ufs_check_int_errors(
+-				pixel_ufs_check_int_errors, NULL);
+-	if (ret)
+-		return ret;
++	if (IS_ENABLED(ENABLE_UFS_STATS)) {
++		ret = register_trace_android_vh_ufs_send_uic_command(
++					pixel_ufs_send_uic_command, NULL);
++		if (ret)
++			return ret;
++
++		ret = register_trace_android_vh_ufs_send_tm_command(
++					pixel_ufs_send_tm_command, NULL);
++		if (ret)
++			return ret;
++
++		ret = register_trace_android_vh_ufs_check_int_errors(
++					pixel_ufs_check_int_errors, NULL);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = register_trace_android_vh_ufs_update_sdev(
+ 				pixel_ufs_update_sdev, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+-	pixel_ufs_init_cmd_log(hba);
+-
+-	INIT_WORK(&ufs->update_sysfs_work, pixel_ufs_update_sysfs_work);
++	if (IS_ENABLED(ENABLE_UFS_STATS))
++		pixel_ufs_init_cmd_log(hba);
+ 
+ 	pixel_init_manual_gc(hba);
+ 
+-- 
+2.56.1
+

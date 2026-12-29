@@ -1,0 +1,39 @@
+From d410fb96bbc0f0a97bf155c5c143dd6096c058a9 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sun, 27 Dec 2026 00:58:18 +0000
+Subject: [PATCH] arm64: gki_defconfig: enable RCU_LAZY default and disable
+ SCHEDSTATS
+
+- Delete CONFIG_RCU_LAZY_DEFAULT_OFF=y (default n) so RCU_LAZY is enabled by
+  default (rcutree.enable_rcu_lazy=Y).
+- Delete CONFIG_SCHEDSTATS=y (default n) to cut scheduler statistics overhead
+  while preserving FTRACE, BPF, and Perfetto.
+- Keep CONFIG_TCP_CONG_BBR=y alongside BBRv3 (default bbr3), Westwood, Cubic,
+  and Reno so users can still switch congestion control algorithms at runtime.
+---
+ arch/arm64/configs/gki_defconfig | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+index 4a6291e..6765572 100644
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -17,7 +17,6 @@ CONFIG_RCU_EXPERT=y
+ CONFIG_RCU_BOOST=y
+ CONFIG_RCU_NOCB_CPU=y
+ CONFIG_RCU_LAZY=y
+-CONFIG_RCU_LAZY_DEFAULT_OFF=y
+ CONFIG_IKCONFIG=y
+ CONFIG_IKCONFIG_PROC=y
+ CONFIG_IKHEADERS=m
+@@ -782,7 +781,6 @@ CONFIG_PANIC_ON_OOPS=y
+ CONFIG_PANIC_TIMEOUT=-1
+ CONFIG_SOFTLOCKUP_DETECTOR=y
+ CONFIG_WQ_WATCHDOG=y
+-CONFIG_SCHEDSTATS=y
+ CONFIG_BUG_ON_DATA_CORRUPTION=y
+ CONFIG_HIST_TRIGGERS=y
+ CONFIG_PID_IN_CONTEXTIDR=y
+-- 
+2.56.1
+

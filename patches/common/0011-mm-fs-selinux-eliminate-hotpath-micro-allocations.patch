@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Mon, 28 Dec 2026 23:16:58 +0000
+Subject: [PATCH] fs, selinux, kernel, drm: eliminate hot-path
+ micro-allocations
+
+Avoid kmalloc()/kfree() (and INIT_ON_ALLOC zeroing) on small CPU-only
+temporary buffers while keeping CONFIG_VMAP_STACK=y intact (none of these
+buffers are ever passed to DMA/scatterlist):
+- kernfs_fop_write_iter(): 64 B stack buffer (Sultan 7798189073).
+- security_context_to_sid_core(): 128 B stack buffers (Sultan b373e38b31).
+- inode_doinit_use_xattr(): INITCONTEXTLEN+1 stack buffer (Sultan 2addcc0b28).
+- prctl_set_vma(): on-stack ANON_VMA_NAME_MAX_LEN copy (Sultan f16e5bc9ad).
+- drm_atomic_bridge_chain_select_bus_fmts(): 1-entry u32 stack var
+  (Sultan d6ac696a61).
+---
+ drivers/gpu/drm/drm_bridge.c   |  8 ++++----
+ fs/kernfs/file.c               | 22 +++++++++++++--------
+ kernel/sys.c                   | 23 ++++++++++++++--------
+ security/selinux/hooks.c       | 15 ++++++--------
+ security/selinux/ss/services.c | 36 +++++++++++++++++++++++++---------
+ 5 files changed, 66 insertions(+), 38 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_bridge.c b/drivers/gpu/drm/drm_bridge.c
+index 1545c50..0eeb90d 100644
+--- a/drivers/gpu/drm/drm_bridge.c
++++ b/drivers/gpu/drm/drm_bridge.c
+@@ -971,6 +971,7 @@ drm_atomic_bridge_chain_select_bus_fmts(struct drm_bridge *bridge,
+ 	struct drm_bridge_state *last_bridge_state;
+ 	unsigned int i, num_out_bus_fmts = 0;
+ 	struct drm_bridge *last_bridge;
++	u32 out_bus_fmts_onstack;
+ 	u32 *out_bus_fmts;
+ 	int ret = 0;
+ 
+@@ -1000,9 +1001,7 @@ drm_atomic_bridge_chain_select_bus_fmts(struct drm_bridge *bridge,
+ 			return -ENOMEM;
+ 	} else {
+ 		num_out_bus_fmts = 1;
+-		out_bus_fmts = kmalloc(sizeof(*out_bus_fmts), GFP_KERNEL);
+-		if (!out_bus_fmts)
+-			return -ENOMEM;
++		out_bus_fmts = &out_bus_fmts_onstack;
+ 
+ 		if (conn->display_info.num_bus_formats &&
+ 		    conn->display_info.bus_formats)
+@@ -1018,7 +1017,8 @@ drm_atomic_bridge_chain_select_bus_fmts(struct drm_bridge *bridge,
+ 			break;
+ 	}
+ 
+-	kfree(out_bus_fmts);
++	if (out_bus_fmts != &out_bus_fmts_onstack)
++		kfree(out_bus_fmts);
+ 
+ 	return ret;
+ }
+diff --git a/fs/kernfs/file.c b/fs/kernfs/file.c
+index 5087d18..caedd8b 100644
+--- a/fs/kernfs/file.c
++++ b/fs/kernfs/file.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/fs.h>
+ #include <linux/seq_file.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/poll.h>
+ #include <linux/pagemap.h>
+@@ -313,6 +314,7 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	struct kernfs_open_file *of = kernfs_of(iocb->ki_filp);
+ 	ssize_t len = iov_iter_count(iter);
+ 	const struct kernfs_ops *ops;
++	char buf_onstack[SZ_64] __aligned(sizeof(long));
+ 	char *buf;
+ 
+ 	if (of->atomic_write_len) {
+@@ -322,13 +324,17 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 		len = min_t(size_t, len, PAGE_SIZE);
+ 	}
+ 
+-	buf = of->prealloc_buf;
+-	if (buf)
+-		mutex_lock(&of->prealloc_mutex);
+-	else
+-		buf = kmalloc(len + 1, GFP_KERNEL);
+-	if (!buf)
+-		return -ENOMEM;
++	if (len < sizeof(buf_onstack)) {
++		buf = buf_onstack;
++	} else {
++		buf = of->prealloc_buf;
++		if (buf)
++			mutex_lock(&of->prealloc_mutex);
++		else
++			buf = kmalloc(len + 1, GFP_KERNEL);
++		if (!buf)
++			return -ENOMEM;
++	}
+ 
+ 	if (copy_from_iter(buf, len, iter) != len) {
+ 		len = -EFAULT;
+@@ -362,7 +368,7 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ out_free:
+ 	if (buf == of->prealloc_buf)
+ 		mutex_unlock(&of->prealloc_mutex);
+-	else
++	else if (buf != buf_onstack)
+ 		kfree(buf);
+ 	return len;
+ }
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 50e53b9..0b6ce2e 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -2348,6 +2348,7 @@ static inline bool is_valid_name_char(char ch)
+ static int prctl_set_vma(unsigned long opt, unsigned long addr,
+ 			 unsigned long size, unsigned long arg)
+ {
++	char name[ANON_VMA_NAME_MAX_LEN] __aligned(sizeof(long));
+ 	struct mm_struct *mm = current->mm;
+ 	const char __user *uname;
+ 	struct anon_vma_name *anon_name = NULL;
+@@ -2358,21 +2359,27 @@ static int prctl_set_vma(unsigned long opt, unsigned long addr,
+ 	case PR_SET_VMA_ANON_NAME:
+ 		uname = (const char __user *)arg;
+ 		if (uname) {
+-			char *name, *pch;
++			char *pch;
++			long len;
+ 
+-			name = strndup_user(uname, ANON_VMA_NAME_MAX_LEN);
+-			if (IS_ERR(name))
+-				return PTR_ERR(name);
++			len = strnlen_user(uname, sizeof(name));
++			if (!len)
++				return -EFAULT;
++
++			if (len > sizeof(name))
++				return -EINVAL;
++
++			if (copy_from_user(name, uname, len))
++				return -EFAULT;
++
++			name[len - 1] = '\0';
+ 
+ 			for (pch = name; *pch != '\0'; pch++) {
+-				if (!is_valid_name_char(*pch)) {
+-					kfree(name);
++				if (!is_valid_name_char(*pch))
+ 					return -EINVAL;
+-				}
+ 			}
+ 			/* anon_vma has its own copy */
+ 			anon_name = anon_vma_name_alloc(name);
+-			kfree(name);
+ 			if (!anon_name)
+ 				return -ENOMEM;
+ 
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+index f36fb9f..8c6076e 100644
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -1380,20 +1380,15 @@ static int inode_doinit_use_xattr(struct inode *inode, struct dentry *dentry,
+ 				  u32 def_sid, u32 *sid)
+ {
+ #define INITCONTEXTLEN 255
+-	char *context;
++	char context_onstack[INITCONTEXTLEN + 1] __aligned(sizeof(long));
++	char *context = context_onstack;
+ 	unsigned int len;
+ 	int rc;
+ 
+ 	len = INITCONTEXTLEN;
+-	context = kmalloc(len + 1, GFP_NOFS);
+-	if (!context)
+-		return -ENOMEM;
+-
+ 	context[len] = '\0';
+ 	rc = __vfs_getxattr(dentry, inode, XATTR_NAME_SELINUX, context, len);
+ 	if (rc == -ERANGE) {
+-		kfree(context);
+-
+ 		/* Need a larger buffer.  Query for the right size. */
+ 		rc = __vfs_getxattr(dentry, inode, XATTR_NAME_SELINUX, NULL, 0);
+ 		if (rc < 0)
+@@ -1409,7 +1404,8 @@ static int inode_doinit_use_xattr(struct inode *inode, struct dentry *dentry,
+ 				    context, len);
+ 	}
+ 	if (rc < 0) {
+-		kfree(context);
++		if (context != context_onstack)
++			kfree(context);
+ 		if (rc != -ENODATA) {
+ 			pr_warn("SELinux: %s:  getxattr returned %d for dev=%s ino=%ld\n",
+ 				__func__, -rc, inode->i_sb->s_id, inode->i_ino);
+@@ -1433,7 +1429,8 @@ static int inode_doinit_use_xattr(struct inode *inode, struct dentry *dentry,
+ 				__func__, context, -rc, dev, ino);
+ 		}
+ 	}
+-	kfree(context);
++	if (context != context_onstack)
++		kfree(context);
+ 	return 0;
+ }
+ 
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index 475473a..8ed258d 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -38,6 +38,7 @@
+  * Copyright (C) 2003 Red Hat, Inc., James Morris <jmorris@redhat.com>
+  */
+ #include <linux/kernel.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/spinlock.h>
+@@ -1554,6 +1555,8 @@ static int security_context_to_sid_core(struct selinux_state *state,
+ 	struct selinux_policy *policy;
+ 	struct policydb *policydb;
+ 	struct sidtab *sidtab;
++	char scontext2_onstack[SZ_128] __aligned(sizeof(long));
++	char str_onstack[SZ_128] __aligned(sizeof(long));
+ 	char *scontext2, *str = NULL;
+ 	struct context context;
+ 	int rc = 0;
+@@ -1563,9 +1566,15 @@ static int security_context_to_sid_core(struct selinux_state *state,
+ 		return -EINVAL;
+ 
+ 	/* Copy the string to allow changes and ensure a NUL terminator */
+-	scontext2 = kmemdup_nul(scontext, scontext_len, gfp_flags);
+-	if (!scontext2)
+-		return -ENOMEM;
++	if (scontext_len < sizeof(scontext2_onstack)) {
++		scontext2 = scontext2_onstack;
++		memcpy(scontext2, scontext, scontext_len);
++		scontext2[scontext_len] = '\0';
++	} else {
++		scontext2 = kmemdup_nul(scontext, scontext_len, gfp_flags);
++		if (!scontext2)
++			return -ENOMEM;
++	}
+ 
+ 	if (!selinux_initialized(state)) {
+ 		u32 i;
+@@ -1585,10 +1594,15 @@ static int security_context_to_sid_core(struct selinux_state *state,
+ 
+ 	if (force) {
+ 		/* Save another copy for storing in uninterpreted form */
+-		rc = -ENOMEM;
+-		str = kstrdup(scontext2, gfp_flags);
+-		if (!str)
+-			goto out;
++		if (scontext2 == scontext2_onstack) {
++			str = str_onstack;
++			memcpy(str, scontext2, scontext_len + 1);
++		} else {
++			rc = -ENOMEM;
++			str = kstrdup(scontext2, gfp_flags);
++			if (!str)
++				goto out;
++		}
+ 	}
+ retry:
+ 	rcu_read_lock();
+@@ -1615,12 +1629,16 @@ retry:
+ 		memcpy(scontext2, scontext, scontext_len);
+ 		goto retry;
+ 	}
++	if (context.str == str_onstack)
++		context.str = NULL;
+ 	context_destroy(&context);
+ out_unlock:
+ 	rcu_read_unlock();
+ out:
+-	kfree(scontext2);
+-	kfree(str);
++	if (scontext2 != scontext2_onstack) {
++		kfree(scontext2);
++		kfree(str);
++	}
+ 	return rc;
+ }
+ 
+-- 
+2.56.1
+

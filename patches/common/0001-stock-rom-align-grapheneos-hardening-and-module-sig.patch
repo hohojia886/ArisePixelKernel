@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sat, 26 Dec 2026 02:55:52 +0000
+Subject: [PATCH] stock-rom: align GrapheneOS hardening and module signing with
+ AOSP
+
+- Restore Stock AOSP module signing/ABI config: CONFIG_MODVERSIONS=y,
+  CONFIG_MODULE_SIG=y, CONFIG_MODULE_SIG_PROTECT=y (remove
+  CONFIG_MODULE_SIG_FORCE=y and CONFIG_MODULE_SIG_SHA256=y so packaged
+  in-build modules load cleanly on Stock ROMs).
+- Restore CONFIG_POSIX_MQUEUE=y and revert GrapheneOS hardening options
+  that hurt performance or Stock ROM compatibility: ARM64_VA_BITS_48,
+  ARCH_MMAP_RND_BITS=33, ARCH_MMAP_RND_COMPAT_BITS=16,
+  RANDOMIZE_KSTACK_OFFSET_DEFAULT, SECURITY_LOCKDOWN_LSM*,
+  LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY, INIT_ON_FREE_DEFAULT_ON,
+  RANDSTRUCT_FULL, DEBUG_SG, and DEBUG_CREDENTIALS.
+- Remove creds_are_invalid and __invalid_creds from
+  android/abi_gki_aarch64_pixel (completing revert of GrapheneOS
+  a844072ee2 DEBUG_CREDENTIALS).
+- Revert bpf_jit_harden default from 2 back to 0.
+- Remove GrapheneOS AID_INET paranoid socket creation checks in
+  inet_create() and inet6_create().
+---
+ android/abi_gki_aarch64_pixel    |  2 --
+ arch/arm64/configs/gki_defconfig | 17 ++++-------------
+ kernel/bpf/core.c                |  2 +-
+ net/ipv4/af_inet.c               | 12 ------------
+ net/ipv6/af_inet6.c              | 10 ----------
+ 5 files changed, 5 insertions(+), 38 deletions(-)
+
+diff --git a/android/abi_gki_aarch64_pixel b/android/abi_gki_aarch64_pixel
+index 586884469..3d4cd3b4d 100644
+--- a/android/abi_gki_aarch64_pixel
++++ b/android/abi_gki_aarch64_pixel
+@@ -297,7 +297,6 @@
+   crc32_le
+   crc8
+   crc8_populate_msb
+-  creds_are_invalid
+   crypto_aead_decrypt
+   crypto_aead_encrypt
+   crypto_aead_setauthsize
+@@ -1157,7 +1156,6 @@
+   int_pow
+   int_sqrt
+   int_to_scsilun
+-  __invalid_creds
+   iomem_resource
+   iommu_alloc_resv_region
+   iommu_attach_device
+diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+index c053c3eca..4f6ccff41 100644
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -1,4 +1,5 @@
+ CONFIG_UAPI_HEADER_TEST=y
++CONFIG_POSIX_MQUEUE=y
+ CONFIG_AUDIT=y
+ CONFIG_NO_HZ=y
+ CONFIG_HIGH_RES_TIMERS=y
+@@ -50,7 +51,6 @@ CONFIG_ARCH_BCM=y
+ CONFIG_ARCH_BRCMSTB=y
+ CONFIG_ARCH_HISI=y
+ CONFIG_ARCH_QCOM=y
+-CONFIG_ARM64_VA_BITS_48=y
+ CONFIG_SCHED_MC=y
+ CONFIG_NR_CPUS=32
+ CONFIG_PARAVIRT_TIME_ACCOUNTING=y
+@@ -91,14 +91,12 @@ CONFIG_KPROBES=y
+ CONFIG_JUMP_LABEL=y
+ CONFIG_SHADOW_CALL_STACK=y
+ CONFIG_CFI_CLANG=y
+-CONFIG_ARCH_MMAP_RND_BITS=33
+-CONFIG_ARCH_MMAP_RND_COMPAT_BITS=16
+-CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y
+ CONFIG_MODULES=y
+ CONFIG_MODULE_UNLOAD=y
++CONFIG_MODVERSIONS=y
+ CONFIG_MODULE_SCMVERSION=y
+-CONFIG_MODULE_SIG_FORCE=y
+-CONFIG_MODULE_SIG_SHA256=y
++CONFIG_MODULE_SIG=y
++CONFIG_MODULE_SIG_PROTECT=y
+ CONFIG_MODPROBE_PATH="/system/bin/modprobe"
+ CONFIG_BLK_DEV_ZONED=y
+ CONFIG_BLK_DEV_THROTTLING=y
+@@ -714,12 +712,7 @@ CONFIG_STATIC_USERMODEHELPER=y
+ CONFIG_STATIC_USERMODEHELPER_PATH=""
+ CONFIG_SECURITY_SELINUX=y
+ CONFIG_SECURITY_SAFESETID=y
+-CONFIG_SECURITY_LOCKDOWN_LSM=y
+-CONFIG_SECURITY_LOCKDOWN_LSM_EARLY=y
+-CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY=y
+ CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+-CONFIG_INIT_ON_FREE_DEFAULT_ON=y
+-CONFIG_RANDSTRUCT_FULL=y
+ CONFIG_CRYPTO_ECDH=y
+ CONFIG_CRYPTO_DES=y
+ CONFIG_CRYPTO_ADIANTUM=y
+@@ -775,9 +768,7 @@ CONFIG_PANIC_TIMEOUT=-1
+ CONFIG_SOFTLOCKUP_DETECTOR=y
+ CONFIG_WQ_WATCHDOG=y
+ CONFIG_SCHEDSTATS=y
+-CONFIG_DEBUG_SG=y
+ CONFIG_BUG_ON_DATA_CORRUPTION=y
+-CONFIG_DEBUG_CREDENTIALS=y
+ CONFIG_HIST_TRIGGERS=y
+ CONFIG_PID_IN_CONTEXTIDR=y
+ CONFIG_KUNIT=y
+diff --git a/kernel/bpf/core.c b/kernel/bpf/core.c
+index 77d863327..a85873a7a 100644
+--- a/kernel/bpf/core.c
++++ b/kernel/bpf/core.c
+@@ -545,7 +545,7 @@ void bpf_prog_kallsyms_del_all(struct bpf_prog *fp)
+ /* All BPF JIT sysctl knobs here. */
+ int bpf_jit_enable   __read_mostly = IS_BUILTIN(CONFIG_BPF_JIT_DEFAULT_ON);
+ int bpf_jit_kallsyms __read_mostly = IS_BUILTIN(CONFIG_BPF_JIT_DEFAULT_ON);
+-int bpf_jit_harden   __read_mostly = 2;
++int bpf_jit_harden   __read_mostly;
+ long bpf_jit_limit   __read_mostly;
+ long bpf_jit_limit_max __read_mostly;
+ 
+diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c
+index eb717852f..489968c6b 100644
+--- a/net/ipv4/af_inet.c
++++ b/net/ipv4/af_inet.c
+@@ -122,15 +122,6 @@
+ #include <trace/events/sock.h>
+ #include <trace/hooks/net.h>
+ 
+-#define AID_INET KGIDT_INIT(3003)
+-
+-static inline int current_has_network(void)
+-{
+-	return in_egroup_p(AID_INET) || capable(CAP_NET_RAW);
+-}
+-
+-int sysctl_reserved_port_bind __read_mostly = 1;
+-
+ /* The inetsw table contains everything that inet_create needs to
+  * build a new socket.
+  */
+@@ -266,9 +257,6 @@ static int inet_create(struct net *net, struct socket *sock, int protocol,
+ 	if (protocol < 0 || protocol >= IPPROTO_MAX)
+ 		return -EINVAL;
+ 
+-	if (!current_has_network())
+-		return -EACCES;
+-
+ 	sock->state = SS_UNCONNECTED;
+ 
+ 	/* Look for the requested type/protocol pair. */
+diff --git a/net/ipv6/af_inet6.c b/net/ipv6/af_inet6.c
+index b1b0d4eeb..7c1cb1a1f 100644
+--- a/net/ipv6/af_inet6.c
++++ b/net/ipv6/af_inet6.c
+@@ -70,13 +70,6 @@
+ 
+ #include <trace/hooks/net.h>
+ 
+-#define AID_INET KGIDT_INIT(3003)
+-
+-static inline int current_has_network(void)
+-{
+-	return in_egroup_p(AID_INET) || capable(CAP_NET_RAW);
+-}
+-
+ #include "ip6_offload.h"
+ 
+ MODULE_AUTHOR("Cast of dozens");
+@@ -140,9 +133,6 @@ static int inet6_create(struct net *net, struct socket *sock, int protocol,
+ 	if (protocol < 0 || protocol >= IPPROTO_MAX)
+ 		return -EINVAL;
+ 
+-	if (!current_has_network())
+-		return -EACCES;
+-
+ 	/* Look for the requested type/protocol pair. */
+ lookup_protocol:
+ 	err = -ESOCKTNOSUPPORT;

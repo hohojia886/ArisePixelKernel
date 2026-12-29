@@ -1,0 +1,51 @@
+name: ArisePixelKernel Release
+
+on:
+  # Runs on the 10th and 25th of each month at 04:27 UTC,
+  # off-peak to avoid GitHub Actions queue congestion.
+  # Note: GitHub Actions only fires schedule triggers on the default branch.
+  schedule:
+    - cron: '27 4 10,25 * *'
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: "Target device group(s) to build"
+        type: choice
+        default: both
+        options:
+          - both
+          - shusky
+          - caimito
+      source_mode:
+        description: "Upstream GrapheneOS source selection mode"
+        type: choice
+        default: latest_tag
+        options:
+          - latest_tag
+          - pinned
+          - branch_head
+      publish_release:
+        description: "Publish GitHub Release after both devices pass (ignored for single-device runs)"
+        type: boolean
+        default: true
+      force_build:
+        description: "Force build and publish even if a release already exists for this upstream commit"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: ./.github/workflows/_build-pixel.yml
+    with:
+      devices: ${{ inputs.devices || 'both' }}
+      source_mode: ${{ inputs.source_mode || 'latest_tag' }}
+      publish_release: ${{ inputs.publish_release != false }}
+      force_build: ${{ inputs.force_build == true }}
+    secrets: inherit

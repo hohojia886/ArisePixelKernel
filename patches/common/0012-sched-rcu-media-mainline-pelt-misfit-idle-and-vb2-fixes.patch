@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Mon, 28 Dec 2026 23:17:32 +0000
+Subject: [PATCH] sched, rcu, media: backport mainline PELT/misfit/idle and vb2
+ fixes
+
+Keep Google's vh_sched and Android 17 ADPF intact while backporting:
+- Export RCU-protected descending asym_cap_list (0ace383b04).
+- Track max_allowed_capacity per task for accurate misfit detection
+  (6d5e89c45c) and avoid inflating balance_interval/nr_balance_failed on
+  migrate_misfit (9d858b5c62).
+- Avoid underestimating task util_est when runnable exceeds enqueued
+  (5add454be1) and fix post_init_entity_util_avg() se_weight() (b850a9c1cd).
+- Drop redundant rmb() in do_idle() (a6e33823b8).
+- Mark rcu_gp and rcu_par_gp workqueues WQ_UNBOUND (450861b140).
+- Use wake_up_sync() in vb2_buffer_done() (fe97fc7826).
+---
+ .../media/common/videobuf2/videobuf2-core.c   |  2 +-
+ include/linux/sched.h                         |  1 +
+ init/init_task.c                              |  1 +
+ kernel/rcu/tree.c                             |  5 +-
+ kernel/sched/fair.c                           | 89 ++++++++++++++-----
+ kernel/sched/idle.c                           |  2 -
+ kernel/sched/sched.h                          | 14 +++
+ kernel/sched/topology.c                       | 43 +++++----
+ 8 files changed, 113 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/media/common/videobuf2/videobuf2-core.c b/drivers/media/common/videobuf2/videobuf2-core.c
+index a50a1f0..5064235 100644
+--- a/drivers/media/common/videobuf2/videobuf2-core.c
++++ b/drivers/media/common/videobuf2/videobuf2-core.c
+@@ -1109,7 +1109,7 @@ void vb2_buffer_done(struct vb2_buffer *vb, enum vb2_buffer_state state)
+ 		return;
+ 	default:
+ 		/* Inform any processes that may be waiting for buffers */
+-		wake_up(&q->done_wq);
++		wake_up_sync(&q->done_wq);
+ 		break;
+ 	}
+ }
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 3bcb021..e7ca035 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -838,6 +838,7 @@ struct task_struct {
+ #endif
+ 
+ 	unsigned int			policy;
++	unsigned long			max_allowed_capacity;
+ 	int				nr_cpus_allowed;
+ 	const cpumask_t			*cpus_ptr;
+ 	cpumask_t			*user_cpus_ptr;
+diff --git a/init/init_task.c b/init/init_task.c
+index b0f8b0a..9a4743d 100644
+--- a/init/init_task.c
++++ b/init/init_task.c
+@@ -82,6 +82,7 @@ struct task_struct init_task
+ 	.cpus_ptr	= &init_task.cpus_mask,
+ 	.user_cpus_ptr	= NULL,
+ 	.cpus_mask	= CPU_MASK_ALL,
++	.max_allowed_capacity	= SCHED_CAPACITY_SCALE,
+ 	.nr_cpus_allowed= NR_CPUS,
+ 	.mm		= NULL,
+ 	.active_mm	= &init_mm,
+diff --git a/kernel/rcu/tree.c b/kernel/rcu/tree.c
+index 75f8107..264e0d4 100644
+--- a/kernel/rcu/tree.c
++++ b/kernel/rcu/tree.c
+@@ -4559,7 +4559,8 @@ static void __init rcu_start_exp_gp_kworkers(void)
+ 
+ static inline void rcu_alloc_par_gp_wq(void)
+ {
+-	rcu_par_gp_wq = alloc_workqueue("rcu_par_gp", WQ_MEM_RECLAIM, 0);
++	rcu_par_gp_wq = alloc_workqueue("rcu_par_gp",
++					WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+ 	WARN_ON(!rcu_par_gp_wq);
+ }
+ #endif /* CONFIG_RCU_EXP_KTHREAD */
+@@ -4923,7 +4924,7 @@ void __init rcu_init(void)
+ 	rcutree_online_cpu(cpu);
+ 
+ 	/* Create workqueue for Tree SRCU and for expedited GPs. */
+-	rcu_gp_wq = alloc_workqueue("rcu_gp", WQ_MEM_RECLAIM, 0);
++	rcu_gp_wq = alloc_workqueue("rcu_gp", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+ 	WARN_ON(!rcu_gp_wq);
+ 	rcu_alloc_par_gp_wq();
+ 
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 1a89448..99f1a89 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -815,7 +815,8 @@ void init_entity_runnable_average(struct sched_entity *se)
+  * With new tasks being created, their initial util_avgs are extrapolated
+  * based on the cfs_rq's current util_avg:
+  *
+- *   util_avg = cfs_rq->util_avg / (cfs_rq->load_avg + 1) * se.load.weight
++ *   util_avg = cfs_rq->avg.util_avg / (cfs_rq->avg.load_avg + 1)
++ *		* se_weight(se)
+  *
+  * However, in many cases, the above util_avg does not give a desired
+  * value. Moreover, the sum of the util_avgs may be divergent, such
+@@ -862,7 +863,7 @@ void post_init_entity_util_avg(struct task_struct *p)
+ 
+ 	if (cap > 0) {
+ 		if (cfs_rq->avg.util_avg != 0) {
+-			sa->util_avg  = cfs_rq->avg.util_avg * se->load.weight;
++			sa->util_avg  = cfs_rq->avg.util_avg * se_weight(se);
+ 			sa->util_avg /= (cfs_rq->avg.load_avg + 1);
+ 
+ 			if (sa->util_avg > cap)
+@@ -4297,6 +4298,11 @@ static inline unsigned long task_util(struct task_struct *p)
+ 	return READ_ONCE(p->se.avg.util_avg);
+ }
+ 
++static inline unsigned long task_runnable(struct task_struct *p)
++{
++	return READ_ONCE(p->se.avg.runnable_avg);
++}
++
+ static inline unsigned long _task_util_est(struct task_struct *p)
+ {
+ 	struct util_est ue = READ_ONCE(p->se.avg.util_est);
+@@ -4420,6 +4426,13 @@ static inline void util_est_update(struct cfs_rq *cfs_rq,
+ 	if (task_util(p) > capacity_orig_of(cpu_of(rq_of(cfs_rq))))
+ 		return;
+ 
++	/*
++	 * To avoid underestimate of task utilization, skip updates of EWMA if
++	 * we cannot grant that thread got all CPU time it wanted.
++	 */
++	if ((ue.enqueued + UTIL_EST_MARGIN) < task_runnable(p))
++		goto done;
++
+ 	/*
+ 	 * Update Task's estimated utilization
+ 	 *
+@@ -4586,17 +4599,19 @@ static inline int task_fits_cpu(struct task_struct *p, int cpu)
+ inline void update_misfit_status(struct task_struct *p, struct rq *rq)
+ {
+ 	bool need_update = true;
++	int cpu = cpu_of(rq);
+ 
+ 	trace_android_rvh_update_misfit_status(p, rq, &need_update);
+ 	if (!sched_asym_cpucap_active() || !need_update)
+ 		return;
+ 
+-	if (!p || p->nr_cpus_allowed == 1) {
+-		rq->misfit_task_load = 0;
+-		return;
+-	}
+-
+-	if (task_fits_cpu(p, cpu_of(rq))) {
++	/*
++	 * Affinity allows us to go somewhere higher?  Or are we on biggest
++	 * available CPU already? Or do we fit into this CPU ?
++	 */
++	if (!p || (p->nr_cpus_allowed == 1) ||
++	    (arch_scale_cpu_capacity(cpu) == p->max_allowed_capacity) ||
++	    task_fits_cpu(p, cpu)) {
+ 		rq->misfit_task_load = 0;
+ 		return;
+ 	}
+@@ -7675,6 +7690,36 @@ static void task_dead_fair(struct task_struct *p)
+ 	remove_entity_load_avg(&p->se);
+ }
+ 
++/*
++ * Set the max capacity the task is allowed to run at for misfit detection.
++ */
++static void set_task_max_allowed_capacity(struct task_struct *p)
++{
++	struct asym_cap_data *entry;
++
++	if (!sched_asym_cpucap_active())
++		return;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(entry, &asym_cap_list, link) {
++		cpumask_t *cpumask;
++
++		cpumask = cpu_capacity_span(entry);
++		if (!cpumask_intersects(p->cpus_ptr, cpumask))
++			continue;
++
++		p->max_allowed_capacity = entry->capacity;
++		break;
++	}
++	rcu_read_unlock();
++}
++
++static void set_cpus_allowed_fair(struct task_struct *p, const struct cpumask *new_mask, u32 flags)
++{
++	set_cpus_allowed_common(p, new_mask, flags);
++	set_task_max_allowed_capacity(p);
++}
++
+ static int
+ balance_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
+ {
+@@ -7684,6 +7729,8 @@ balance_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
+ 
+ 	return sched_balance_newidle(rq, rf) != 0;
+ }
++#else
++static inline void set_task_max_allowed_capacity(struct task_struct *p) {}
+ #endif /* CONFIG_SMP */
+ 
+ static unsigned long wakeup_gran(struct sched_entity *se)
+@@ -9163,16 +9210,10 @@ check_cpu_capacity(struct rq *rq, struct sched_domain *sd)
+ 				(rq->cpu_capacity_orig * 100));
+ }
+ 
+-/*
+- * Check whether a rq has a misfit task and if it looks like we can actually
+- * help that task: we can migrate the task to a CPU of higher capacity, or
+- * the task's current CPU is heavily pressured.
+- */
+-static inline int check_misfit_status(struct rq *rq, struct sched_domain *sd)
++/* Check if the rq has a misfit task */
++static inline bool check_misfit_status(struct rq *rq)
+ {
+-	return rq->misfit_task_load &&
+-		(rq->cpu_capacity_orig < rq->rd->max_cpu_capacity ||
+-		 check_cpu_capacity(rq, sd));
++	return rq->misfit_task_load;
+ }
+ 
+ /*
+@@ -10869,7 +10910,8 @@ more_balance:
+ 		 * frequent, pollute the failure counter causing
+ 		 * excessive cache_hot migrations and active balances.
+ 		 */
+-		if (idle != CPU_NEWLY_IDLE)
++		if (idle != CPU_NEWLY_IDLE &&
++		    env.migration_type != migrate_misfit)
+ 			sd->nr_balance_failed++;
+ 
+ 		if (need_active_balance(&env)) {
+@@ -10953,7 +10995,8 @@ out_one_pinned:
+ 	 * skyrocketing in a short amount of time. Skip the balance_interval
+ 	 * increase logic to avoid that.
+ 	 */
+-	if (env.idle == CPU_NEWLY_IDLE)
++	if (env.idle == CPU_NEWLY_IDLE ||
++	    env.migration_type == migrate_misfit)
+ 		goto out;
+ 
+ 	/* tune up the balancing interval */
+@@ -11372,7 +11415,7 @@ static void nohz_balancer_kick(struct rq *rq)
+ 		 * When ASYM_CPUCAPACITY; see if there's a higher capacity CPU
+ 		 * to run the misfit task on.
+ 		 */
+-		if (check_misfit_status(rq, sd)) {
++		if (check_misfit_status(rq)) {
+ 			flags = NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
+ 			goto unlock;
+ 		}
+@@ -12073,6 +12116,8 @@ static void task_fork_fair(struct task_struct *p)
+ 	rq_lock(rq, &rf);
+ 	update_rq_clock(rq);
+ 
++	set_task_max_allowed_capacity(p);
++
+ 	cfs_rq = task_cfs_rq(current);
+ 	curr = cfs_rq->curr;
+ 	if (curr) {
+@@ -12251,6 +12296,8 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
+ {
+ 	attach_task_cfs_rq(p);
+ 
++	set_task_max_allowed_capacity(p);
++
+ 	if (task_on_rq_queued(p)) {
+ 		/*
+ 		 * We were most likely switched from sched_rt, so
+@@ -12635,7 +12682,7 @@ DEFINE_SCHED_CLASS(fair) = {
+ 	.rq_offline		= rq_offline_fair,
+ 
+ 	.task_dead		= task_dead_fair,
+-	.set_cpus_allowed	= set_cpus_allowed_common,
++	.set_cpus_allowed	= set_cpus_allowed_fair,
+ #endif
+ 
+ 	.task_tick		= task_tick_fair,
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+index f8d32e1..bd8419c 100644
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -297,8 +297,6 @@ static void do_idle(void)
+ 	tick_nohz_idle_enter();
+ 
+ 	while (!need_resched()) {
+-		rmb();
+-
+ 		local_irq_disable();
+ 
+ 		if (cpu_is_offline(cpu)) {
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index d545b66..cee9587 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -122,6 +122,20 @@ extern unsigned int sysctl_sched_rt_period;
+ extern int sysctl_sched_rt_runtime;
+ extern int sched_rr_timeslice;
+ 
++/*
++ * Asymmetric CPU capacity bits
++ */
++struct asym_cap_data {
++	struct list_head link;
++	struct rcu_head rcu;
++	unsigned long capacity;
++	unsigned long cpus[];
++};
++
++extern struct list_head asym_cap_list;
++
++#define cpu_capacity_span(asym_data) to_cpumask((asym_data)->cpus)
++
+ /*
+  * Helpers for converting nanosecond timing to jiffy resolution
+  */
+diff --git a/kernel/sched/topology.c b/kernel/sched/topology.c
+index d6c87cd..1425553 100644
+--- a/kernel/sched/topology.c
++++ b/kernel/sched/topology.c
+@@ -1290,24 +1290,13 @@ next:
+ 	update_group_capacity(sd, cpu);
+ }
+ 
+-/*
+- * Asymmetric CPU capacity bits
+- */
+-struct asym_cap_data {
+-	struct list_head link;
+-	unsigned long capacity;
+-	unsigned long cpus[];
+-};
+-
+ /*
+  * Set of available CPUs grouped by their corresponding capacities
+  * Each list entry contains a CPU mask reflecting CPUs that share the same
+  * capacity.
+  * The lifespan of data is unlimited.
+  */
+-static LIST_HEAD(asym_cap_list);
+-
+-#define cpu_capacity_span(asym_data) to_cpumask((asym_data)->cpus)
++LIST_HEAD(asym_cap_list);
+ 
+ /*
+  * Verify whether there is any CPU capacity asymmetry in a given sched domain.
+@@ -1347,21 +1336,39 @@ asym_cpu_capacity_classify(const struct cpumask *sd_span,
+ 
+ }
+ 
++static void free_asym_cap_entry(struct rcu_head *head)
++{
++	struct asym_cap_data *entry = container_of(head, struct asym_cap_data, rcu);
++	kfree(entry);
++}
++
+ static inline void asym_cpu_capacity_update_data(int cpu)
+ {
+ 	unsigned long capacity = arch_scale_cpu_capacity(cpu);
+-	struct asym_cap_data *entry = NULL;
++	struct asym_cap_data *insert_entry = NULL;
++	struct asym_cap_data *entry;
+ 
++	/*
++	 * Search if capacity already exists. If not, track the entry
++	 * where we should insert to keep the list ordered descendingly.
++	 */
+ 	list_for_each_entry(entry, &asym_cap_list, link) {
+ 		if (capacity == entry->capacity)
+ 			goto done;
++		else if (!insert_entry && capacity > entry->capacity)
++			insert_entry = list_prev_entry(entry, link);
+ 	}
+ 
+ 	entry = kzalloc(sizeof(*entry) + cpumask_size(), GFP_KERNEL);
+ 	if (WARN_ONCE(!entry, "Failed to allocate memory for asymmetry data\n"))
+ 		return;
+ 	entry->capacity = capacity;
+-	list_add(&entry->link, &asym_cap_list);
++
++	/* If NULL then the new capacity is the smallest, add last. */
++	if (!insert_entry)
++		list_add_tail_rcu(&entry->link, &asym_cap_list);
++	else
++		list_add_rcu(&entry->link, &insert_entry->link);
+ done:
+ 	__cpumask_set_cpu(cpu, cpu_capacity_span(entry));
+ }
+@@ -1384,8 +1391,8 @@ static void asym_cpu_capacity_scan(void)
+ 
+ 	list_for_each_entry_safe(entry, next, &asym_cap_list, link) {
+ 		if (cpumask_empty(cpu_capacity_span(entry))) {
+-			list_del(&entry->link);
+-			kfree(entry);
++			list_del_rcu(&entry->link);
++			call_rcu(&entry->rcu, free_asym_cap_entry);
+ 		}
+ 	}
+ 
+@@ -1395,8 +1402,8 @@ static void asym_cpu_capacity_scan(void)
+ 	 */
+ 	if (list_is_singular(&asym_cap_list)) {
+ 		entry = list_first_entry(&asym_cap_list, typeof(*entry), link);
+-		list_del(&entry->link);
+-		kfree(entry);
++		list_del_rcu(&entry->link);
++		call_rcu(&entry->rcu, free_asym_cap_entry);
+ 	}
+ }
+ 
+-- 
+2.56.1
+

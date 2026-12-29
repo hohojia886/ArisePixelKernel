@@ -1,0 +1,386 @@
+### AnyKernel3 Full-Kernel 5-Partition Repack Script
+## Target: @DEVICE_TARGET@ (@DEVICE_LABEL@)
+## Base: GrapheneOS @KMI_VERSION@ (Linux @KVER@, @RELEASE_ID@, arm64-only)
+##
+## Atomic flashing order (aborts cleanly before touching any partition on error):
+##   1. Verify SHA-256 of all 5 partition images + bundled kernelsu.ko via IMAGES.sha256.
+##   2. Unpack active boot image and verify existing kernel major.minor matches @KMAJOR@.
+##   3. Prepare/pre-patch init_boot (Priority 1: user-placed init_boot.img; Priority 2:
+##      in-place re-patch of existing KernelSU-Next LKM; leave Magisk/stock untouched).
+##   4. Best-effort backup of stock boot (and previous init_boot if patching).
+##   5. Flash boot (Image.lz4 preserving AVBf), vendor_kernel_boot, dtbo, vendor_dlkm,
+##      and system_dlkm (httools_static auto-patches AVB hashtree/FEC when dm-verity is on).
+##   6. Flash pre-verified zero-padded init_boot-new.img (if prepared in step 3).
+
+### AnyKernel setup
+# global properties
+properties() { '
+kernel.string=ArisePixelKernel-@DEVICE_TARGET@-@KVER@-@RELEASE_ID@ (Full Kernel, arm64 AK3)
+do.devicecheck=1
+do.modules=0
+do.systemless=0
+do.cleanup=1
+do.cleanuponabort=0
+@DEVICE_PROPERTIES@
+supported.versions=
+supported.patchlevels=
+supported.vendorpatchlevels=
+'; } # end properties
+
+# Explicit busybox path (AnyKernel3's update-binary declares bb as local).
+[ "$AKHOME" ] || AKHOME=$PWD;
+bb=$AKHOME/tools/busybox;
+
+# OrangeFox/TWRP compatibility: some recovery ramdisks omit ro.boot.* Android props,
+# so fall back to reading androidboot.* keys directly from /proc/bootconfig.
+ORIG_GETPROP=$(command -v getprop 2>/dev/null || true);
+_bootconfig_prop() {
+  [ -r /proc/bootconfig ] || return 1;
+  "$bb" sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" /proc/bootconfig 2>/dev/null \
+    | "$bb" head -n1 | "$bb" tr -d '"[:space:]';
+}
+getprop() {
+  local val="";
+  if [ -n "$ORIG_GETPROP" ]; then
+    val=$("$ORIG_GETPROP" "$1" 2>/dev/null);
+  fi;
+  if [ -z "$val" ]; then
+    case "$1" in
+      ro.boot.slot_suffix) val=$(_bootconfig_prop androidboot.slot_suffix);;
+      ro.boot.slot)        val=$(_bootconfig_prop androidboot.slot);;
+      ro.boot.hardware)    val=$(_bootconfig_prop androidboot.hardware);;
+    esac;
+  fi;
+  echo "$val";
+}
+
+# Full-kernel shell variables (init_boot is handled separately by dual-mode KSU logic below).
+BLOCK=boot;
+IS_SLOT_DEVICE=1;
+RAMDISK_COMPRESSION=auto;
+PATCH_VBMETA_FLAG=auto;
+NO_MAGISK_CHECK=1;
+
+# import AnyKernel3 functions and resolve active slot $BLOCK
+. tools/ak3-core.sh;
+
+# Additional hardware guard via getprop / /proc/bootconfig
+hw=$(getprop ro.boot.hardware 2>/dev/null);
+[ -n "$hw" ] || hw=$(getprop ro.hardware 2>/dev/null);
+if [ -n "$hw" ]; then
+  case "$hw" in
+    @HW_CASE@) ;;
+    *) abort "Unsupported hardware '$hw' for ArisePixelKernel (@DEVICE_TARGET@). Aborting...";;
+  esac;
+fi;
+
+# Step 1: Verify SHA256 checksums of ALL 5 bundled partition images + matched kernelsu.ko
+# before touching any partition.
+ui_print "Verifying checksums for all 5 kernel images and kernelsu.ko...";
+if [ ! -f "$AKHOME/IMAGES.sha256" ]; then
+  abort "Missing IMAGES.sha256 in archive. Aborting...";
+fi;
+checked_count=0;
+for img_name in Image.lz4 dtbo.img vendor_kernel_boot.img vendor_dlkm.img system_dlkm.img kernelsu.ko; do
+  if [ ! -f "$AKHOME/$img_name" ]; then
+    abort "Missing required file '$img_name' in archive. Aborting...";
+  fi;
+  expected_sha=$("$bb" awk -v target="$img_name" '{f=$2; sub(/^\*/, "", f); if (f == target) {print $1; exit}}' "$AKHOME/IMAGES.sha256" 2>/dev/null);
+  actual_sha=$("$bb" sha256sum "$AKHOME/$img_name" 2>/dev/null | "$bb" awk '{print $1}');
+  if [ -z "$expected_sha" ] || [ "$actual_sha" != "$expected_sha" ]; then
+    abort "SHA256 mismatch for $img_name (expected $expected_sha, got $actual_sha). Aborting...";
+  fi;
+  checked_count=$((checked_count + 1));
+done;
+if [ "$checked_count" -ne 6 ]; then
+  abort "Expected 6 verified files, got $checked_count. Aborting...";
+fi;
+ui_print "All 6 file checksums verified OK.";
+
+# Step 2: Dump and unpack stock boot without unpacking ramdisk (boot v4 has kernel only).
+split_boot;
+
+# Verify existing kernel major.minor on target boot partition matches @KMAJOR@.
+cur_kver="";
+if [ -f "$SPLITIMG/kernel" ]; then
+  cur_kver=$("$bb" strings "$SPLITIMG/kernel" 2>/dev/null \
+    | "$bb" grep -m1 '^Linux version ' \
+    | "$bb" sed -n 's/^Linux version \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p');
+  if [ -z "$cur_kver" ] && [ -x "$AKHOME/tools/magiskboot" ]; then
+    if "$AKHOME/tools/magiskboot" decompress "$SPLITIMG/kernel" "$AKHOME/tmp-stock-kernel" >/dev/null 2>&1; then
+      cur_kver=$("$bb" strings "$AKHOME/tmp-stock-kernel" 2>/dev/null \
+        | "$bb" grep -m1 '^Linux version ' \
+        | "$bb" sed -n 's/^Linux version \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p');
+      rm -f "$AKHOME/tmp-stock-kernel";
+    fi;
+  fi;
+fi;
+if [ -z "$cur_kver" ]; then
+  cur_kver=$("$bb" uname -r 2>/dev/null \
+    | "$bb" sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p');
+fi;
+cur_kmajor=$(echo "$cur_kver" | "$bb" cut -d. -f1-2);
+if [ -z "$cur_kmajor" ]; then
+  abort "Unable to detect existing kernel version on target boot partition. Aborting...";
+fi;
+if [ "$cur_kmajor" != "@KMAJOR@" ]; then
+  abort "Incompatible kernel version: target boot has '$cur_kver' ($cur_kmajor), but this package requires @KMAJOR@.x. Aborting...";
+fi;
+if [ "$cur_kver" != "@KVER@" ]; then
+  ui_print "Warning: target boot is '$cur_kver', package is '@KVER@' (same @KMAJOR@.x series; continuing).";
+else
+  ui_print "Verified target boot kernel version: $cur_kver (exact match)";
+fi;
+
+# Select writable backup directory for stock boot (and optional init_boot) backups.
+BACKUP_DIR="";
+if [ -d /data/local/tmp ] && touch /data/local/tmp/.ak3_wtest 2>/dev/null; then
+  rm -f /data/local/tmp/.ak3_wtest;
+  BACKUP_DIR=/data/local/tmp;
+elif [ -d /tmp ] && touch /tmp/.ak3_wtest 2>/dev/null; then
+  rm -f /tmp/.ak3_wtest;
+  BACKUP_DIR=/tmp;
+fi;
+
+# ------------------------------------------------------------------------------
+# Step 3: Dual-mode KernelSU-Next LKM init_boot preparation (BEFORE modifying any partition)
+#   Priority 1: User-placed init_boot.img in /sdcard or /sdcard/Download (never deleted)
+#   Priority 2: Existing KernelSU-Next LKM in active init_boot (re-patched in place)
+#   Otherwise (Magisk or untouched stock): leave init_boot untouched
+# ------------------------------------------------------------------------------
+_inspect_init_boot() {
+  local target="$1";
+  IB_VALID=0;
+  IB_IS_MAGISK=0;
+  IB_IS_KSU=0;
+  local magic="";
+  magic=$("$bb" head -c 8 "$target" 2>/dev/null);
+  if [ "$magic" != "ANDROID!" ]; then
+    return 1;
+  fi;
+  rm -rf "$AKHOME/ib_inspect";
+  mkdir -p "$AKHOME/ib_inspect";
+  if ! (cd "$AKHOME/ib_inspect" && "$AKHOME/tools/magiskboot" unpack -h "$target" >/dev/null 2>&1); then
+    rm -rf "$AKHOME/ib_inspect";
+    return 1;
+  fi;
+  if [ -f "$AKHOME/ib_inspect/kernel" ]; then
+    rm -rf "$AKHOME/ib_inspect";
+    return 2;
+  fi;
+  if [ ! -s "$AKHOME/ib_inspect/ramdisk.cpio" ]; then
+    rm -rf "$AKHOME/ib_inspect";
+    return 1;
+  fi;
+  if "$AKHOME/tools/magiskboot" cpio "$AKHOME/ib_inspect/ramdisk.cpio" "exists .backup/.magisk" >/dev/null 2>&1; then
+    IB_IS_MAGISK=1;
+  fi;
+  if "$AKHOME/tools/magiskboot" cpio "$AKHOME/ib_inspect/ramdisk.cpio" "exists kernelsu.ko" >/dev/null 2>&1; then
+    IB_IS_KSU=1;
+  fi;
+  IB_VALID=1;
+  rm -rf "$AKHOME/ib_inspect";
+  return 0;
+}
+
+INIT_BOOT_MODE="skip-no-partition";
+INIT_BOOT_BLK="";
+for cand in \
+  "/dev/block/by-name/init_boot$SLOT" \
+  "/dev/block/bootdevice/by-name/init_boot$SLOT" \
+  "/dev/block/platform/13200000.ufs/by-name/init_boot$SLOT"; do
+  if [ -b "$cand" ]; then
+    INIT_BOOT_BLK="$cand";
+    break;
+  fi;
+done;
+if [ -z "$INIT_BOOT_BLK" ] && [ -z "$SLOT" ] && [ -b /dev/block/by-name/init_boot ]; then
+  INIT_BOOT_BLK=/dev/block/by-name/init_boot;
+fi;
+
+INIT_BOOT_FILE="";
+for fcand in \
+  /sdcard/init_boot.img \
+  /sdcard/Download/init_boot.img \
+  /data/media/0/init_boot.img \
+  /data/media/0/Download/init_boot.img; do
+  if [ -f "$fcand" ] && [ -s "$fcand" ]; then
+    INIT_BOOT_FILE="$fcand";
+    break;
+  fi;
+done;
+
+INIT_BOOT_SIZE=0;
+rm -f "$AKHOME/init_boot-cur.img" "$AKHOME/init_boot-src.img" "$AKHOME/init_boot-new.img";
+if [ -z "$INIT_BOOT_BLK" ]; then
+  if [ -n "$INIT_BOOT_FILE" ]; then
+    abort "Found $INIT_BOOT_FILE but active init_boot block device was not found. Aborting...";
+  fi;
+  ui_print "Warning: active init_boot partition not found; skipping init_boot check.";
+else
+  ui_print "Checking init_boot ($INIT_BOOT_BLK)...";
+  if ! "$bb" dd if="$INIT_BOOT_BLK" of="$AKHOME/init_boot-cur.img" bs=4096 2>/dev/null; then
+    abort "Failed to read active init_boot partition ($INIT_BOOT_BLK). Aborting...";
+  fi;
+  INIT_BOOT_SIZE=$("$bb" wc -c < "$AKHOME/init_boot-cur.img" 2>/dev/null || echo 0);
+  if [ "$INIT_BOOT_SIZE" -le 0 ]; then
+    abort "Active init_boot dump is empty ($INIT_BOOT_BLK). Aborting...";
+  fi;
+
+  if [ -n "$INIT_BOOT_FILE" ]; then
+    ui_print "Priority 1: detected $INIT_BOOT_FILE (source file will NOT be deleted).";
+    _inspect_init_boot "$INIT_BOOT_FILE";
+    rc=$?;
+    if [ "$rc" -eq 2 ]; then
+      abort "$INIT_BOOT_FILE contains a kernel image (looks like boot.img, not init_boot.img). Aborting...";
+    elif [ "$rc" -ne 0 ]; then
+      abort "$INIT_BOOT_FILE is not a valid Android init_boot.img. Aborting...";
+    fi;
+    if [ "$IB_IS_MAGISK" -eq 1 ]; then
+      abort "$INIT_BOOT_FILE is Magisk-patched and cannot be patched with KernelSU-Next. Please place stock init_boot.img instead. Aborting...";
+    fi;
+    cp -f "$INIT_BOOT_FILE" "$AKHOME/init_boot-src.img" || abort "Failed to copy $INIT_BOOT_FILE. Aborting...";
+    INIT_BOOT_MODE="file ($INIT_BOOT_FILE)";
+  else
+    _inspect_init_boot "$AKHOME/init_boot-cur.img";
+    rc=$?;
+    if [ "$rc" -ne 0 ]; then
+      ui_print "Warning: could not parse active init_boot; leaving init_boot untouched.";
+      INIT_BOOT_MODE="skip-unparseable";
+    elif [ "$IB_IS_MAGISK" -eq 1 ]; then
+      ui_print "Magisk detected in init_boot; leaving init_boot untouched.";
+      INIT_BOOT_MODE="skip-magisk";
+    elif [ "$IB_IS_KSU" -eq 1 ]; then
+      ui_print "Existing KernelSU-Next LKM detected in init_boot; will re-patch in place with matched kernelsu.ko.";
+      cp -f "$AKHOME/init_boot-cur.img" "$AKHOME/init_boot-src.img" || abort "Failed to stage active init_boot. Aborting...";
+      INIT_BOOT_MODE="in-place (existing KernelSU-Next LKM)";
+    else
+      ui_print "Stock/non-KSU init_boot detected and no /sdcard/init_boot.img found; leaving init_boot untouched.";
+      INIT_BOOT_MODE="skip-stock";
+    fi;
+  fi;
+
+  if [ -s "$AKHOME/init_boot-src.img" ]; then
+    if [ ! -x "$AKHOME/tools/ksud" ]; then
+      abort "Missing bundled tools/ksud binary. Aborting...";
+    fi;
+    ui_print "Pre-patching init_boot with matched kernelsu.ko (before flashing any partition)...";
+    rm -rf "$AKHOME/ksud_tmp";
+    mkdir -p "$AKHOME/ksud_tmp";
+    ksud_out=$(TMPDIR="$AKHOME/ksud_tmp" "$AKHOME/tools/ksud" boot-patch \
+      -b "$AKHOME/init_boot-src.img" \
+      -m "$AKHOME/kernelsu.ko" \
+      --kmi "@KMI_VERSION@" \
+      --arch aarch64 \
+      --out "$AKHOME" \
+      --out-name init_boot-new.img 2>&1);
+    ksud_rc=$?;
+    rm -rf "$AKHOME/ksud_tmp";
+    if [ "$ksud_rc" -ne 0 ] || [ ! -s "$AKHOME/init_boot-new.img" ]; then
+      ui_print "$ksud_out";
+      abort "ksud boot-patch failed (rc=$ksud_rc). No partitions were modified. Aborting...";
+    fi;
+    new_ib_magic=$("$bb" head -c 8 "$AKHOME/init_boot-new.img" 2>/dev/null);
+    if [ "$new_ib_magic" != "ANDROID!" ]; then
+      abort "Patched init_boot-new.img has invalid magic. No partitions were modified. Aborting...";
+    fi;
+    new_ib_size=$("$bb" wc -c < "$AKHOME/init_boot-new.img" 2>/dev/null || echo 0);
+    if [ "$new_ib_size" -le 0 ] || [ "$new_ib_size" -gt "$INIT_BOOT_SIZE" ]; then
+      abort "Patched init_boot-new.img size ($new_ib_size) exceeds partition size ($INIT_BOOT_SIZE). No partitions were modified. Aborting...";
+    fi;
+    # Zero-pad to exact partition size so no stale trailing AVB footer from the previous
+    # init_boot image remains on disk past the end of the newly written image.
+    if [ "$new_ib_size" -lt "$INIT_BOOT_SIZE" ]; then
+      rem=$((INIT_BOOT_SIZE - new_ib_size));
+      pad_blocks=$(( (rem + 4095) / 4096 ));
+      "$bb" dd if=/dev/zero bs=4096 count="$pad_blocks" 2>/dev/null | "$bb" head -c "$rem" >> "$AKHOME/init_boot-new.img";
+      final_ib_size=$("$bb" wc -c < "$AKHOME/init_boot-new.img" 2>/dev/null || echo 0);
+      if [ "$final_ib_size" -ne "$INIT_BOOT_SIZE" ]; then
+        abort "Failed to pad init_boot-new.img to partition size ($final_ib_size != $INIT_BOOT_SIZE). No partitions were modified. Aborting...";
+      fi;
+    fi;
+    ui_print "Verified patched init_boot-new.img ($INIT_BOOT_SIZE bytes, ready to flash).";
+  fi;
+fi;
+
+# Step 4: Best-effort backup of stock boot image before modifying $BLOCK.
+if [ -n "$BACKUP_DIR" ]; then
+  BACKUP_PATH="$BACKUP_DIR/boot-before.img";
+  if cp -f "$BOOTIMG" "$BACKUP_PATH" 2>/dev/null; then
+    chmod 600 "$BACKUP_PATH" 2>/dev/null;
+    ui_print "Stock boot backed up to $BACKUP_PATH";
+  else
+    rm -f "$BACKUP_PATH" 2>/dev/null;
+    ui_print "Warning: failed to write backup to $BACKUP_PATH (continuing)";
+  fi;
+fi;
+
+# Check stock boot for AVB 2.0 footer (AVBf magic at size - 64).
+HAD_AVBF=0;
+stock_magic=$("$bb" tail -c 64 "$BOOTIMG" 2>/dev/null | "$bb" dd bs=4 count=1 2>/dev/null);
+if [ "$stock_magic" = "AVBf" ]; then
+  HAD_AVBF=1;
+  ui_print "Detected AVB 2.0 footer (AVBf) on stock boot.";
+fi;
+
+# Step 5a: Repack boot with Image.lz4 (preserving stock header, os_patch_level, AVBf footer).
+ui_print "Flashing boot (Image.lz4)...";
+flash_boot;
+
+if [ "$HAD_AVBF" = 1 ]; then
+  new_magic=$("$bb" tail -c 64 "$AKHOME/boot-new.img" 2>/dev/null | "$bb" dd bs=4 count=1 2>/dev/null);
+  if [ "$new_magic" = "AVBf" ]; then
+    ui_print "Verified AVB 2.0 footer (AVBf) preserved in repacked boot.";
+  else
+    ui_print "Warning: AVBf footer not found at end of repacked boot-new.img!";
+  fi;
+fi;
+
+# Step 5b-5e: Flash matched full-kernel partition images.
+# AnyKernel3's flash_generic invokes capntrips httools_static to patch AVB hashtrees and
+# FEC metadata inside vbmeta* when dm-verity is enabled, keeping verified boot enforcing.
+ui_print "Flashing vendor_kernel_boot...";
+flash_generic vendor_kernel_boot;
+
+ui_print "Flashing dtbo...";
+flash_generic dtbo;
+
+ui_print "Flashing vendor_dlkm (auto-patching AVB hashtree if dm-verity enabled)...";
+flash_generic vendor_dlkm;
+
+ui_print "Flashing system_dlkm (auto-patching AVB hashtree if dm-verity enabled)...";
+flash_generic system_dlkm;
+
+# Step 6: Flash pre-verified patched init_boot (only if prepared in step 3).
+if [ -s "$AKHOME/init_boot-new.img" ]; then
+  INIT_BOOT_BACKUP="";
+  if [ -n "$BACKUP_DIR" ]; then
+    INIT_BOOT_BACKUP="$BACKUP_DIR/init_boot-before.img";
+    if cp -f "$AKHOME/init_boot-cur.img" "$INIT_BOOT_BACKUP" 2>/dev/null; then
+      chmod 600 "$INIT_BOOT_BACKUP" 2>/dev/null;
+      ui_print "Previous init_boot backed up to $INIT_BOOT_BACKUP";
+    else
+      rm -f "$INIT_BOOT_BACKUP" 2>/dev/null;
+      INIT_BOOT_BACKUP="";
+      ui_print "Warning: failed to write init_boot backup (continuing)";
+    fi;
+  fi;
+  ui_print "Flashing patched init_boot ($INIT_BOOT_BLK)...";
+  isro=$("$bb" blockdev --getro "$INIT_BOOT_BLK" 2>/dev/null || echo 0);
+  "$bb" blockdev --setrw "$INIT_BOOT_BLK" 2>/dev/null || true;
+  if ! "$bb" dd if="$AKHOME/init_boot-new.img" of="$INIT_BOOT_BLK" bs=4096 2>/dev/null; then
+    if [ "$isro" != "0" ]; then
+      "$bb" blockdev --setro "$INIT_BOOT_BLK" 2>/dev/null || true;
+    fi;
+    abort "Failed writing patched init_boot! Backup: ${INIT_BOOT_BACKUP:-none}";
+  fi;
+  "$bb" sync;
+  if [ "$isro" != "0" ]; then
+    "$bb" blockdev --setro "$INIT_BOOT_BLK" 2>/dev/null || true;
+  fi;
+  ui_print "Done! All 5 kernel partitions flashed and init_boot auto-patched via $INIT_BOOT_MODE.";
+else
+  ui_print "Done! All 5 kernel partitions flashed; init_boot was left untouched ($INIT_BOOT_MODE).";
+fi;
+ui_print "Reboot to boot ArisePixelKernel.";
+## end full-kernel install

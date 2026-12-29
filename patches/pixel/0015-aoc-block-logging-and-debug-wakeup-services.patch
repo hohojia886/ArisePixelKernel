@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Mon, 28 Dec 2026 23:21:16 +0000
+Subject: [PATCH] aoc: block wakeup-capable "logging" and "debug" diagnostic
+ services
+
+Standalone reversible patch (Pack 3E-2, Sultan 9c7ec656fb + 26a36f51a8):
+skip creating the "logging" and "debug" AoC service devices so they cannot
+repeatedly wake the AP via 18300000.mbox during deep sleep. Verified that
+aoc_core_suspend(), aoc_core_resume(), and aoc_process_services() all handle
+NULL service slots safely.
+---
+ private/google-modules/aoc/aoc.c | 22 ++++++++++++----------
+ 1 file changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/private/google-modules/aoc/aoc.c b/private/google-modules/aoc/aoc.c
+index bf475d7..2fc4012 100644
+--- a/private/google-modules/aoc/aoc.c
++++ b/private/google-modules/aoc/aoc.c
+@@ -1210,16 +1210,18 @@ static struct aoc_service_dev *create_service_device(struct aoc_prvdata *prvdata
+ 	if (!s)
+ 		return NULL;
+ 
+-	dev = kzalloc(sizeof(struct aoc_service_dev), GFP_KERNEL);
+-	if (!dev)
+-		return NULL;
+-	prvdata->services[index] = dev;
+-
+ 	name = aoc_service_name(s);
+ 	if (!name)
+ 		return NULL;
+ 
+ 	memcpy_fromio(service_name, name, sizeof(service_name));
++	if (!strcmp(service_name, "logging") || !strcmp(service_name, "debug"))
++		return NULL;
++
++	dev = kzalloc(sizeof(struct aoc_service_dev), GFP_KERNEL);
++	if (!dev)
++		return NULL;
++	prvdata->services[index] = dev;
+ 
+ 	dev_set_name(&dev->dev, "%s", service_name);
+ 	dev->dev.parent = parent;
+@@ -1414,15 +1416,15 @@ static void aoc_did_become_online(struct work_struct *work)
+ 	}
+ 
+ 	for (i = 0; i < s; i++) {
+-		if (!create_service_device(prvdata, i)) {
+-			dev_err(prvdata->dev, "failed to create service device at index %d\n", i);
+-			goto err;
+-		}
++		create_service_device(prvdata, i);
+ 	}
+ 
+ 	aoc_state = AOC_STATE_ONLINE;
+ 
+ 	for (i = 0; i < s; i++) {
++		if (!prvdata->services[i])
++			continue;
++
+ 		ret = device_register(&prvdata->services[i]->dev);
+ 		if (ret)
+ 			dev_err(dev, "failed to register service device %s err=%d\n",
+@@ -1656,7 +1658,7 @@ static void aoc_process_services(struct aoc_prvdata *prvdata, int offset)
+ 	for (i = 0; i < services; i++) {
+ 		service_dev = service_dev_at_index(prvdata, i);
+ 		if (!service_dev)
+-			goto exit;
++			continue;
+ 
+ 		service = service_dev->service;
+ 		if (service_dev->mbox_index != offset)
+-- 
+2.56.1
+

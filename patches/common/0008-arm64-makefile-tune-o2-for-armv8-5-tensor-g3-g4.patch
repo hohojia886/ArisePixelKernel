@@ -1,0 +1,33 @@
+From 8c5fa92887723940f540785b4008f2cf473f538a Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sat, 26 Dec 2026 15:50:00 -0800
+Subject: [PATCH] arm64: Makefile: tune -O2 for ARMv8.5-A Tensor G3/G4
+ pipelines
+
+- Add -march=armv8.5-a and -mtune=cortex-a715 via cc-option while keeping
+  CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE (-O2, no -O3).
+- Preserve -Wa,-march=$(asm-arch) and -DARM64_ASM_ARCH so ARM64_ASM_PREAMBLE
+  remains intact.
+---
+ arch/arm64/Makefile | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/Makefile b/arch/arm64/Makefile
+index c1984a2dc..d308d8eeb 100644
+--- a/arch/arm64/Makefile
++++ b/arch/arm64/Makefile
+@@ -114,6 +114,11 @@ KBUILD_CFLAGS	+= -Wa,-march=$(asm-arch) \
+ 		   -DARM64_ASM_ARCH='"$(asm-arch)"'
+ endif
+ 
++# Target ARMv8.5-A (common ISA baseline for Tensor G3 ARMv9.0 and Tensor G4 ARMv9.2)
++# and tune -O2 scheduling for Cortex-A715/A720 out-of-order pipelines.
++KBUILD_CFLAGS	+= $(call cc-option,-march=armv8.5-a)
++KBUILD_CFLAGS	+= $(call cc-option,-mtune=cortex-a715)
++
+ ifeq ($(CONFIG_SHADOW_CALL_STACK), y)
+ KBUILD_CFLAGS	+= -ffixed-x18
+ endif
+-- 
+2.56.1
+

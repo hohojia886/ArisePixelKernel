@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sat, 26 Dec 2026 14:55:28 +0000
+Subject: [PATCH] stock-rom: restore remaining AOSP gki_defconfig compatibility
+ options
+
+Restore Stock AOSP gki_defconfig defaults omitted by GrapheneOS (matching polq12 Stock Pixel compatibility baseline):
+
+- Disable CONFIG_ARM64_BTI_KERNEL (# CONFIG_ARM64_BTI_KERNEL is not set)
+- Enable CONFIG_UNWIND_PATCH_PAC_INTO_SCS=y
+- Enable CONFIG_HIBERNATION=y and CONFIG_BINFMT_MISC=y
+- Remove GrapheneOS CONFIG_RESET_ATTACK_MITIGATION=y and
+  CONFIG_EFI_DISABLE_PCI_DMA=y
+- Remove # CONFIG_LDISC_AUTOLOAD is not set
+---
+ arch/arm64/configs/gki_defconfig | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+index 8f6440b..4a6291e 100644
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -60,11 +60,14 @@ CONFIG_ARMV8_DEPRECATED=y
+ CONFIG_SWP_EMULATION=y
+ CONFIG_CP15_BARRIER_EMULATION=y
+ CONFIG_SETEND_EMULATION=y
++# CONFIG_ARM64_BTI_KERNEL is not set
+ CONFIG_RANDOMIZE_BASE=y
+ # CONFIG_RANDOMIZE_MODULE_REGION_FULL is not set
++CONFIG_UNWIND_PATCH_PAC_INTO_SCS=y
+ CONFIG_CMDLINE="console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan.page_alloc.sample=10 kasan.stacktrace=off kvm-arm.mode=protected bootconfig ioremap_guard"
+ CONFIG_CMDLINE_EXTEND=y
+ # CONFIG_DMI is not set
++CONFIG_HIBERNATION=y
+ CONFIG_PM_USERSPACE_AUTOSLEEP=y
+ CONFIG_PM_WAKELOCKS=y
+ CONFIG_PM_WAKELOCKS_LIMIT=0
+@@ -110,6 +113,7 @@ CONFIG_BFQ_GROUP_IOSCHED=y
+ CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX=1024
+ CONFIG_GKI_HACKS_TO_FIX=y
+ # CONFIG_CORE_DUMP_DEFAULT_ELF_HEADERS is not set
++CONFIG_BINFMT_MISC=y
+ # CONFIG_SLAB_MERGE_DEFAULT is not set
+ CONFIG_SLAB_FREELIST_RANDOM=y
+ CONFIG_SLAB_FREELIST_HARDENED=y
+@@ -326,8 +330,6 @@ CONFIG_ARM_SCMI_TRANSPORT_VIRTIO=y
+ CONFIG_ARM_SCPI_PROTOCOL=y
+ # CONFIG_ARM_SCPI_POWER_DOMAIN is not set
+ # CONFIG_EFI_ARMSTUB_DTB_LOADER is not set
+-CONFIG_RESET_ATTACK_MITIGATION=y
+-CONFIG_EFI_DISABLE_PCI_DMA=y
+ CONFIG_GNSS=y
+ CONFIG_ZRAM=m
+ CONFIG_BLK_DEV_LOOP=y
+@@ -407,7 +409,6 @@ CONFIG_INPUT_MISC=y
+ CONFIG_INPUT_UINPUT=y
+ # CONFIG_VT is not set
+ # CONFIG_LEGACY_PTYS is not set
+-# CONFIG_LDISC_AUTOLOAD is not set
+ CONFIG_SERIAL_8250=y
+ # CONFIG_SERIAL_8250_DEPRECATED_OPTIONS is not set
+ CONFIG_SERIAL_8250_CONSOLE=y
+-- 
+2.56.1
+

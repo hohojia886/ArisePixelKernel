@@ -1,0 +1,259 @@
+From c4cab62fc5f89eb3e891ecc21ab6b5bf5b93ff68 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Sun, 27 Dec 2026 03:05:08 +0000
+Subject: [PATCH] wlan: bcmdhd: disable parallel TX tasklet, cut wakelocks, and
+ fix upstream bugs
+
+Applied to both bcm4398 (shusky) and bcm4390 (caimito):
+- Remove -DDHD_LB_TXP from Kbuild to avoid >1 ms softirq TX stalls.
+- Reduce OOB_WAKE_LOCK_TIMEOUT from 500 ms to 100 ms and drop redundant
+  dhd_os_wake_lock_timeout() inside dhd_os_wake_unlock().
+- Remove errant preempt_disable()/preempt_enable() pairs in wl_cfgscan.c.
+- Call si_detach(bus->sih) when re-attaching PCIe bus to fix sih memory leak.
+- Validate TLV header and neighbor report fixed length in wl_cfg80211_recv_nbr_resp().
+- On bcm4390, notify wl2wbrc_wlan_off_finished() even when Wi-Fi was off at boot
+  so Bluetooth firmware download does not stall.
+---
+ private/google-modules/wlan/bcm4390/Kbuild        | 2 +-
+ private/google-modules/wlan/bcm4390/dhd.h         | 2 +-
+ private/google-modules/wlan/bcm4390/dhd_linux.c   | 1 -
+ private/google-modules/wlan/bcm4390/dhd_pcie.c    | 7 ++++++-
+ private/google-modules/wlan/bcm4390/wl_android.c  | 8 +++++---
+ private/google-modules/wlan/bcm4390/wl_cfgscan.c  | 4 ----
+ private/google-modules/wlan/bcm4398/Kbuild        | 2 +-
+ private/google-modules/wlan/bcm4398/dhd.h         | 2 +-
+ private/google-modules/wlan/bcm4398/dhd_linux.c   | 1 -
+ private/google-modules/wlan/bcm4398/dhd_pcie.c    | 7 ++++++-
+ private/google-modules/wlan/bcm4398/wl_cfg80211.c | 2 +-
+ private/google-modules/wlan/bcm4398/wl_cfgscan.c  | 4 ----
+ 12 files changed, 22 insertions(+), 20 deletions(-)
+
+diff --git a/private/google-modules/wlan/bcm4390/Kbuild b/private/google-modules/wlan/bcm4390/Kbuild
+index 4b0f380..92ac8e3 100644
+--- a/private/google-modules/wlan/bcm4390/Kbuild
++++ b/private/google-modules/wlan/bcm4390/Kbuild
+@@ -384,7 +384,7 @@ ifneq ($(CONFIG_BCMDHD_PCIE),)
+   # DHD_LB_TXP - Perform TX Packet processing in parallel, default disabled,
+   #   enabled using DHD_LB_TXP_DEFAULT_ENAB
+   # DHD_LB_STATS - To display the Load Blancing statistics
+-  DHDCFLAGS += -DDHD_LB -DDHD_LB_RXP -DDHD_LB_TXP -DDHD_LB_STATS
++  DHDCFLAGS += -DDHD_LB -DDHD_LB_RXP -DDHD_LB_STATS
+ 
+   ifneq ($(CONFIG_ARCH_BRCMSTB),)
+     DHDCFLAGS += -DDHD_LB_CPU_SET8=0x000 -DDHD_LB_CPU_SET4=0x000 -DDHD_LB_CPU_SET0=0x00E
+diff --git a/private/google-modules/wlan/bcm4390/dhd.h b/private/google-modules/wlan/bcm4390/dhd.h
+index 776c262..19865a2 100644
+--- a/private/google-modules/wlan/bcm4390/dhd.h
++++ b/private/google-modules/wlan/bcm4390/dhd.h
+@@ -2644,7 +2644,7 @@ static inline void MUTEX_UNLOCK_SOFTAP_SET(dhd_pub_t *dhdp)
+ #endif /* defined(OEM_ANDROID) */
+ 
+ #ifdef BCMPCIE_OOB_HOST_WAKE
+-#define OOB_WAKE_LOCK_TIMEOUT 500
++#define OOB_WAKE_LOCK_TIMEOUT 100
+ extern void dhd_os_oob_irq_wake_lock_timeout(dhd_pub_t *pub, int val);
+ extern void dhd_os_oob_irq_wake_unlock(dhd_pub_t *pub);
+ 
+diff --git a/private/google-modules/wlan/bcm4390/dhd_linux.c b/private/google-modules/wlan/bcm4390/dhd_linux.c
+index 90bdfc5..8abad69 100644
+--- a/private/google-modules/wlan/bcm4390/dhd_linux.c
++++ b/private/google-modules/wlan/bcm4390/dhd_linux.c
+@@ -20181,7 +20181,6 @@ int dhd_os_wake_unlock(dhd_pub_t *pub)
+ 	unsigned long flags;
+ 	int ret = 0;
+ 
+-	dhd_os_wake_lock_timeout(pub);
+ 	if (dhd && (dhd->dhd_state & DHD_ATTACH_STATE_WAKELOCKS_INIT)) {
+ 		DHD_WAKE_SPIN_LOCK(&dhd->wakelock_spinlock, flags);
+ 
+diff --git a/private/google-modules/wlan/bcm4390/dhd_pcie.c b/private/google-modules/wlan/bcm4390/dhd_pcie.c
+index f08389e..cf51fdf 100644
+--- a/private/google-modules/wlan/bcm4390/dhd_pcie.c
++++ b/private/google-modules/wlan/bcm4390/dhd_pcie.c
+@@ -2635,7 +2635,12 @@ dhdpcie_dongle_attach(dhd_bus_t *bus)
+ 	dhd_init_backplane_access_lock(bus);
+ 
+ 	bus->alp_only = TRUE;
+-	bus->sih = NULL;
++
++	/* Clean up after the last bus attachment */
++	if (bus->sih) {
++		si_detach(bus->sih);
++		bus->sih = NULL;
++	}
+ 
+ 	/* Checking PCIe bus status with reading configuration space */
+ 	val = OSL_PCI_READ_CONFIG(osh, PCI_CFG_VID, sizeof(uint32));
+diff --git a/private/google-modules/wlan/bcm4390/wl_android.c b/private/google-modules/wlan/bcm4390/wl_android.c
+index 10b5103..7809b2c 100644
+--- a/private/google-modules/wlan/bcm4390/wl_android.c
++++ b/private/google-modules/wlan/bcm4390/wl_android.c
+@@ -6063,11 +6063,13 @@ int wl_android_wifi_off(struct net_device *dev, bool force_off)
+ 			DHD_PRINT(("%s() platform set power off is skipped due to init\n",
+ 				__FUNCTION__));
+ 		}
++		g_wifi_on = FALSE;
++	}
+ #ifdef WBRC
++	if (wifi_on || force_off) {
+ 		wl2wbrc_wlan_off_finished();
+-#endif /* WBRC */
+-		g_wifi_on = FALSE;
+ 	}
++#endif /* WBRC */
+ 	dhd_net_if_unlock(dev);
+ 
+ 	return ret;
+@@ -16891,7 +16893,7 @@ wl_cfg80211_recv_nbr_resp(struct net_device *dev, uint8 *body, uint body_len)
+ 	wl_roam_channel_list_t channel_list;
+ #endif /* HOST_RCC_UPDATE */
+ 
+-	if (body_len < DOT11_RM_ACTION_LEN) {
++	if (body_len < DOT11_RM_ACTION_LEN + BCM_TLV_HDR_SIZE + DOT11_NEIGHBOR_REP_IE_FIXED_LEN) {
+ 		WL_ERR(("Received Neighbor Report frame with incorrect length %d\n",
+ 			body_len));
+ 		return BCME_ERROR;
+diff --git a/private/google-modules/wlan/bcm4390/wl_cfgscan.c b/private/google-modules/wlan/bcm4390/wl_cfgscan.c
+index 3a62584..8ab79f1 100644
+--- a/private/google-modules/wlan/bcm4390/wl_cfgscan.c
++++ b/private/google-modules/wlan/bcm4390/wl_cfgscan.c
+@@ -538,7 +538,6 @@ wl_inform_bss(struct bcm_cfg80211 *cfg)
+ #ifdef ESCAN_CHANNEL_CACHE
+ 	reset_roam_cache(cfg);
+ #endif /* ESCAN_CHANNEL_CACHE */
+-	preempt_disable();
+ 	bi = next_bss(bss_list, bi);
+ 	for_each_bss(bss_list, bi, i) {
+ #ifdef ESCAN_CHANNEL_CACHE
+@@ -549,7 +548,6 @@ wl_inform_bss(struct bcm_cfg80211 *cfg)
+ 			WL_ERR(("bss inform failed\n"));
+ 		}
+ 	}
+-	preempt_enable();
+ 	WL_MEM(("cfg80211 scan cache updated\n"));
+ #if defined(ROAM_CHANNEL_CACHE) && defined(HOST_RCC_UPDATE)
+ 	/* print_roam_cache(); */
+@@ -1327,7 +1325,6 @@ s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg, wl_pfn_scanresult_v3_1_t *p
+ 		return -EINVAL;
+ 	}
+ 
+-	preempt_disable();
+ #ifdef ESCAN_CHANNEL_CACHE
+ 	add_roam_cache(cfg, bi);
+ #endif /* ESCAN_CHANNEL_CACHE */
+@@ -1335,7 +1332,6 @@ s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg, wl_pfn_scanresult_v3_1_t *p
+ 	if (unlikely(err)) {
+ 		WL_ERR(("bss inform failed\n"));
+ 	}
+-	preempt_enable();
+ 	WL_MEM(("cfg80211 scan cache updated\n"));
+ exit:
+ 	return err;
+diff --git a/private/google-modules/wlan/bcm4398/Kbuild b/private/google-modules/wlan/bcm4398/Kbuild
+index dc98f7f..1901edd 100644
+--- a/private/google-modules/wlan/bcm4398/Kbuild
++++ b/private/google-modules/wlan/bcm4398/Kbuild
+@@ -323,7 +323,7 @@ endif
+     # DHD_LB_RXP - Perform RX Packet processing in parallel, default enabled
+     # DHD_LB_TXP - Perform TX Packet processing in parallel, default disabled, enabled using DHD_LB_TXP_DEFAULT_ENAB
+     # DHD_LB_STATS - To display the Load Blancing statistics
+-	DHDCFLAGS += -DDHD_LB -DDHD_LB_RXP -DDHD_LB_TXP -DDHD_LB_STATS
++	DHDCFLAGS += -DDHD_LB -DDHD_LB_RXP -DDHD_LB_STATS
+ 	DHDCFLAGS += -DDHD_LB_CPU_SET8=0x100 -DDHD_LB_CPU_SET4=0x0F0 -DDHD_LB_CPU_SET0=0x00E
+     # GRO (Generic Receive Offload) feature
+ 	DHDCFLAGS += -DENABLE_DHD_GRO
+diff --git a/private/google-modules/wlan/bcm4398/dhd.h b/private/google-modules/wlan/bcm4398/dhd.h
+index 754728f..3a8e202 100644
+--- a/private/google-modules/wlan/bcm4398/dhd.h
++++ b/private/google-modules/wlan/bcm4398/dhd.h
+@@ -2510,7 +2510,7 @@ inline static void MUTEX_UNLOCK_SOFTAP_SET(dhd_pub_t * dhdp)
+ #endif /* defined(OEM_ANDROID) */
+ 
+ #ifdef BCMPCIE_OOB_HOST_WAKE
+-#define OOB_WAKE_LOCK_TIMEOUT 500
++#define OOB_WAKE_LOCK_TIMEOUT 100
+ extern void dhd_os_oob_irq_wake_lock_timeout(dhd_pub_t *pub, int val);
+ extern void dhd_os_oob_irq_wake_unlock(dhd_pub_t *pub);
+ 
+diff --git a/private/google-modules/wlan/bcm4398/dhd_linux.c b/private/google-modules/wlan/bcm4398/dhd_linux.c
+index d3b8171..edbbe96 100644
+--- a/private/google-modules/wlan/bcm4398/dhd_linux.c
++++ b/private/google-modules/wlan/bcm4398/dhd_linux.c
+@@ -19003,7 +19003,6 @@ int dhd_os_wake_unlock(dhd_pub_t *pub)
+ 	unsigned long flags;
+ 	int ret = 0;
+ 
+-	dhd_os_wake_lock_timeout(pub);
+ 	if (dhd && (dhd->dhd_state & DHD_ATTACH_STATE_WAKELOCKS_INIT)) {
+ 		DHD_WAKE_SPIN_LOCK(&dhd->wakelock_spinlock, flags);
+ 
+diff --git a/private/google-modules/wlan/bcm4398/dhd_pcie.c b/private/google-modules/wlan/bcm4398/dhd_pcie.c
+index 15b3ed8..035c62c 100644
+--- a/private/google-modules/wlan/bcm4398/dhd_pcie.c
++++ b/private/google-modules/wlan/bcm4398/dhd_pcie.c
+@@ -2706,7 +2706,12 @@ dhdpcie_dongle_attach(dhd_bus_t *bus)
+ 	dhd_init_backplane_access_lock(bus);
+ 
+ 	bus->alp_only = TRUE;
+-	bus->sih = NULL;
++
++	/* Clean up after the last bus attachment */
++	if (bus->sih) {
++		si_detach(bus->sih);
++		bus->sih = NULL;
++	}
+ 
+ 	/* Checking PCIe bus status with reading configuration space */
+ 	val = OSL_PCI_READ_CONFIG(osh, PCI_CFG_VID, sizeof(uint32));
+diff --git a/private/google-modules/wlan/bcm4398/wl_cfg80211.c b/private/google-modules/wlan/bcm4398/wl_cfg80211.c
+index 022a740..ff8c285 100644
+--- a/private/google-modules/wlan/bcm4398/wl_cfg80211.c
++++ b/private/google-modules/wlan/bcm4398/wl_cfg80211.c
+@@ -24434,7 +24434,7 @@ wl_cfg80211_recv_nbr_resp(struct net_device *dev, uint8 *body, uint body_len)
+ 	wl_roam_channel_list_t channel_list;
+ #endif /* HOST_RCC_UPDATE */
+ 
+-	if (body_len < DOT11_RM_ACTION_LEN) {
++	if (body_len < DOT11_RM_ACTION_LEN + BCM_TLV_HDR_SIZE + DOT11_NEIGHBOR_REP_IE_FIXED_LEN) {
+ 		WL_ERR(("Received Neighbor Report frame with incorrect length %d\n",
+ 			body_len));
+ 		return BCME_ERROR;
+diff --git a/private/google-modules/wlan/bcm4398/wl_cfgscan.c b/private/google-modules/wlan/bcm4398/wl_cfgscan.c
+index 9c7fa14..19e8e83 100644
+--- a/private/google-modules/wlan/bcm4398/wl_cfgscan.c
++++ b/private/google-modules/wlan/bcm4398/wl_cfgscan.c
+@@ -533,7 +533,6 @@ wl_inform_bss(struct bcm_cfg80211 *cfg)
+ #ifdef ESCAN_CHANNEL_CACHE
+ 	reset_roam_cache(cfg);
+ #endif /* ESCAN_CHANNEL_CACHE */
+-	preempt_disable();
+ 	bi = next_bss(bss_list, bi);
+ 	for_each_bss(bss_list, bi, i) {
+ #ifdef ESCAN_CHANNEL_CACHE
+@@ -544,7 +543,6 @@ wl_inform_bss(struct bcm_cfg80211 *cfg)
+ 			WL_ERR(("bss inform failed\n"));
+ 		}
+ 	}
+-	preempt_enable();
+ 	WL_MEM(("cfg80211 scan cache updated\n"));
+ #if defined(ROAM_CHANNEL_CACHE) && defined(HOST_RCC_UPDATE)
+ 	/* print_roam_cache(); */
+@@ -1321,7 +1319,6 @@ s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg, wl_pfn_scanresult_v3_1_t *p
+ 		return -EINVAL;
+ 	}
+ 
+-	preempt_disable();
+ #ifdef ESCAN_CHANNEL_CACHE
+ 	add_roam_cache(cfg, bi);
+ #endif /* ESCAN_CHANNEL_CACHE */
+@@ -1329,7 +1326,6 @@ s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg, wl_pfn_scanresult_v3_1_t *p
+ 	if (unlikely(err)) {
+ 		WL_ERR(("bss inform failed\n"));
+ 	}
+-	preempt_enable();
+ 	WL_MEM(("cfg80211 scan cache updated\n"));
+ exit:
+ 	return err;
+-- 
+2.56.1
+
