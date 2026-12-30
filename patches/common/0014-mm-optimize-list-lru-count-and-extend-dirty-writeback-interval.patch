@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Wed, 30 Dec 2026 12:23:10 +0000
+Subject: [PATCH] mm: optimize list_lru_count_one and extend dirty writeback
+ interval
+
+Pack P4 (common):
+- In list_lru_count_one(), skip rcu_read_lock()/rcu_read_unlock() and
+  xa_load() for non-memcg-aware LRUs, NULL memcg, and root_mem_cgroup
+  (idx < 0), making the fast-path effective even with CONFIG_MEMCG=y.
+- Extend default dirty_writeback_interval from 5s (500) to 15s (1500
+  centiseconds) to batch background flushes and reduce UFS/CPU wakeups
+  (remains runtime-tunable via /proc/sys/vm/dirty_writeback_centisecs).
+---
+ mm/list_lru.c       | 13 +++++++++----
+ mm/page-writeback.c |  2 +-
+ 2 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/mm/list_lru.c b/mm/list_lru.c
+index a05e5be..7d06c05 100644
+--- a/mm/list_lru.c
++++ b/mm/list_lru.c
+@@ -178,13 +178,18 @@ EXPORT_SYMBOL_GPL(list_lru_isolate_move);
+ unsigned long list_lru_count_one(struct list_lru *lru,
+ 				 int nid, struct mem_cgroup *memcg)
+ {
++	int idx = memcg_kmem_id(memcg);
+ 	struct list_lru_one *l;
+ 	long count;
+ 
+-	rcu_read_lock();
+-	l = list_lru_from_memcg_idx(lru, nid, memcg_kmem_id(memcg));
+-	count = l ? READ_ONCE(l->nr_items) : 0;
+-	rcu_read_unlock();
++	if (!list_lru_memcg_aware(lru) || idx < 0) {
++		count = READ_ONCE(lru->node[nid].lru.nr_items);
++	} else {
++		rcu_read_lock();
++		l = list_lru_from_memcg_idx(lru, nid, idx);
++		count = l ? READ_ONCE(l->nr_items) : 0;
++		rcu_read_unlock();
++	}
+ 
+ 	if (unlikely(count < 0))
+ 		count = 0;
+diff --git a/mm/page-writeback.c b/mm/page-writeback.c
+index 919bac4..3cd4b55 100644
+--- a/mm/page-writeback.c
++++ b/mm/page-writeback.c
+@@ -99,7 +99,7 @@ static unsigned long vm_dirty_bytes;
+ /*
+  * The interval between `kupdate'-style writebacks
+  */
+-unsigned int dirty_writeback_interval = 5 * 100; /* centiseconds */
++unsigned int dirty_writeback_interval = 15 * 100; /* centiseconds */
+ 
+ EXPORT_SYMBOL_GPL(dirty_writeback_interval);
+ 
+-- 
+2.56.1
+

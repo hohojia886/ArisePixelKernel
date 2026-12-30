@@ -54,6 +54,53 @@ Preserve or explicitly re-evaluate these invariants before modifying patches, co
 
 ---
 
+## [2026-12-30] Power Efficiency Pack (P1–P4)
+
+### Summary
+
+Adds 4 independently revertible power-efficiency patches (`2` common + `2` pixel; **31 total**: `14` common + `17` pixel) targeting lower active power, deeper idle efficiency, fewer background wakeups, and reduced hot-path overhead on Stock Android 17 QPR2 while preserving full `vh_sched` KMI compatibility and `CONFIG_VMAP_STACK=y`.
+
+### Changes
+
+#### `patches/common/` (`14` total)
+- **`0013-cpuidle-optimize-teo-governor-and-idle-entry-resched-check.patch` (Pack P3 — Common):**
+  - `include/linux/cpuidle.h`: removes the early `return idx;` inside `__CPU_PM_CPU_IDLE_ENTER()` and aborts deep idle entry immediately when `unlikely(need_resched())` (without adding `<linux/sched.h>`).
+  - `drivers/cpuidle/governors/teo.c`: backports mainline Linux 6.3–6.6 TEO optimizations (no upfront `tick_nohz_get_sleep_length()`, avoid stopping tick unnecessarily on bailout, `tick_hits` statistics, removal of `recent` intercepts metric, and non-existent intercept fix) and drops the `cpu_data->utilized` WFI-forcing heuristic that trapped 2-state Pixel CPUs in WFI whenever PELT util exceeded `1.56%`. **Preserves `teo_cpu_get_util_threshold()`, `teo_cpu_set_util_threshold()`, and `util_threshold` for `vh_sched` KMI compatibility.**
+- **`0014-mm-optimize-list-lru-count-and-extend-dirty-writeback-interval.patch` (Pack P4 — Common):**
+  - `mm/list_lru.c`: skips `rcu_read_lock()`/`rcu_read_unlock()` and `xa_load()` in `list_lru_count_one()` when `!list_lru_memcg_aware(lru) || idx < 0` (effective even with `CONFIG_MEMCG=y`).
+  - `mm/page-writeback.c`: extends default `dirty_writeback_interval` from `5 * 100` (`5s`) to `15 * 100` (`15s`; runtime-tunable via `/proc/sys/vm/dirty_writeback_centisecs`).
+
+#### `patches/pixel/` (`17` total)
+- **`0016-radio-cpif-block-tpmon-cpu-int-mif-frequency-boosts.patch` (Pack P1 — Pixel):**
+  - `private/google-modules/radio/samsung/{s5300,s5400}/cpif_tp_monitor.c`: skips registering `TPMON_TARGET_{MIF,INT_FREQ,CPU_CL0,CPU_CL1,CPU_CL2}{,_MAX}` boosts inside `tpmon_parse_dt()` (after Sultan `f7d268ed14` / `6cfc88406c`), requiring no DTBO changes while keeping RPS, GRO, PCIe low-power, IRQ affinity, and BTS intact.
+- **`0017-soc-google-sched-pixel-prefer-lower-opp-and-fix-mct-double-stop.patch` (Pack P2 + P3 — Pixel):**
+  - `private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c`: in `get_next_freq()`, prefers the next lower OPP when the clamped raw target frequency exceeds it by less than `15%` of the step to the upper OPP (guarded for `policy->freq_table`, `idx >= 0`, underflow, and division by zero; zero new KMI exports).
+  - `private/google-modules/soc/gs/drivers/clocksource/exynos_mct.c`: removes the redundant conditional `exynos4_mct_tick_stop(mevt, 0)` immediately before the unconditional stop in `exynos4_mct_tick_isr()` (Sultan `446b141e0a`).
+
+### Rationale & Deferred Items
+
+- **`BUILD_BUG_ON(MAX_TPMON_TARGET != ...)` omitted:** avoids fragile enum-count coupling while still filtering all 10 CPU/INT/MIF targets explicitly in `tpmon_parse_dt()`.
+- **Prime-core frequency cap (P5) left to userspace:** intentionally not hardcoded in kernel so rooted users can toggle limits dynamically via Tasker/MacroDroid (`scaling_max_freq` on `policy8` for `shusky` / `policy7` for `caimito`).
+- **`README.md` / `README_ZHT.md` unchanged:** kept focused on everyday user guidance.
+
+### Developer On-Device Verification Additions (Toybox / MSYS2)
+
+```sh
+MSYS_NO_PATHCONV=1 ./adb shell -T "su -c sh" <<'EOF'
+cat /proc/sys/vm/dirty_writeback_centisecs
+dmesg | grep -iE 'tpmon|cpif_tpmon' | tail -n 30 || echo "(none)"
+EOF
+```
+
+Expected: `dirty_writeback_centisecs` prints `1500`, and no CPU/INT/MIF `tpmon` boost registrations appear in `dmesg`.
+
+### Verification
+
+- All `14` `patches/common/*.patch` and `17` `patches/pixel/*.patch` applied cleanly via `git am --3way` against pinned GrapheneOS `23ac7980cc59f8953593688735f2dee4df035509` and `dfa8e70a254bd49b2570413531243d4fbde07dc6` with clean `git diff --check`.
+- Verified `teo.c` preserves `EXPORT_SYMBOL_GPL(teo_cpu_get_util_threshold)` / `EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold)` and removes all `recent_idx` / `utilized` leftovers.
+
+---
+
 ## [2026-12-28] Initial Official Release (`v6.1.196-17-qpr2-20261226`)
 
 ### Summary

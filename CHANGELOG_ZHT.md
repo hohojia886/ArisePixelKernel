@@ -54,6 +54,53 @@
 
 ---
 
+## [2026-12-30] 極致省電最佳化組合（P1–P4）
+
+### 摘要
+
+新增 4 個可獨立回退的省電最佳化修補檔（`2` common + `2` pixel；**總計 31 個**：`14` common + `17` pixel），涵蓋降低主動耗電、提升深度休眠效率、減少背景喚醒與消除熱路徑額外開銷，同時完整保留 `vh_sched` KMI 相容性與 `CONFIG_VMAP_STACK=y`。
+
+### 變更內容
+
+#### `patches/common/`（共 `14` 個）
+- **`0013-cpuidle-optimize-teo-governor-and-idle-entry-resched-check.patch`（P3 — Common）：**
+  - `include/linux/cpuidle.h`：移除 `__CPU_PM_CPU_IDLE_ENTER()` 巨集內的提早 `return idx;`，並在 `unlikely(need_resched())` 時直接中止進入深層休眠（未新增 `<linux/sched.h>`）。
+  - `drivers/cpuidle/governors/teo.c`：回補 Linux 6.3–6.6 主線 TEO 最佳化（移除預先呼叫 `tick_nohz_get_sleep_length()`、提早返回時不誤停 tick、新增 `tick_hits` 統計、移除 `recent` 攔截指標、修正不存在的攔截計數），並移除會讓 2 狀態 Pixel CPU 在 PELT util > `1.56%` 時卡在 WFI 的 `cpu_data->utilized` 啟發式。**嚴格保留 `teo_cpu_get_util_threshold()`、`teo_cpu_set_util_threshold()` 與 `util_threshold` 以維護 `vh_sched` KMI 相容性。**
+- **`0014-mm-optimize-list-lru-count-and-extend-dirty-writeback-interval.patch`（P4 — Common）：**
+  - `mm/list_lru.c`：於 `list_lru_count_one()` 在 `!list_lru_memcg_aware(lru) || idx < 0` 時跳過 `rcu_read_lock()`／`rcu_read_unlock()` 與 `xa_load()`（在 `CONFIG_MEMCG=y` 下同樣有效）。
+  - `mm/page-writeback.c`：將預設 `dirty_writeback_interval` 由 `5 * 100`（`5` 秒）延長為 `15 * 100`（`15` 秒；仍可透過 `/proc/sys/vm/dirty_writeback_centisecs` 動態調整）。
+
+#### `patches/pixel/`（共 `17` 個）
+- **`0016-radio-cpif-block-tpmon-cpu-int-mif-frequency-boosts.patch`（P1 — Pixel）：**
+  - `private/google-modules/radio/samsung/{s5300,s5400}/cpif_tp_monitor.c`：參考 Sultan `f7d268ed14`／`6cfc88406c`，於 `tpmon_parse_dt()` 略過註冊 `TPMON_TARGET_{MIF,INT_FREQ,CPU_CL0,CPU_CL1,CPU_CL2}{,_MAX}` 頻率提升項目，免改 DTBO 且保留 RPS、GRO、PCIe 省電、IRQ affinity 與 BTS 目標。
+- **`0017-soc-google-sched-pixel-prefer-lower-opp-and-fix-mct-double-stop.patch`（P2 + P3 — Pixel）：**
+  - `private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c`：於 `get_next_freq()` 夾限後的原始目標頻率僅高於下一階 OPP 不到升頻間距 `15%` 時優先停留在較低 OPP（含 `policy->freq_table`、`idx >= 0`、無號數下溢與除零防護，無新增 KMI 匯出）。
+  - `private/google-modules/soc/gs/drivers/clocksource/exynos_mct.c`：移除 `exynos4_mct_tick_isr()` 中在無條件呼叫前重複的條件式 `exynos4_mct_tick_stop(mevt, 0)`（Sultan `446b141e0a`）。
+
+### 設計理由與保留項目
+
+- **未使用 `BUILD_BUG_ON(MAX_TPMON_TARGET != ...)`：** 避免與上游 enum 總數強耦合，直接以 `switch` 明確過濾 10 項 CPU/INT/MIF 目標。
+- **超大核上限（P5）交由使用者空間控管：** 不寫死於核心內，已 Root 使用者可透過 Tasker／MacroDroid 依場景動態調整 `scaling_max_freq`（`shusky` 為 `policy8`、`caimito` 為 `policy7`）。
+- **`README.md` / `README_ZHT.md` 維持不變：** 持續以一般使用者容易閱讀的說明為主。
+
+### 開發者實機驗證補充指令（Toybox / MSYS2）
+
+```sh
+MSYS_NO_PATHCONV=1 ./adb shell -T "su -c sh" <<'EOF'
+cat /proc/sys/vm/dirty_writeback_centisecs
+dmesg | grep -iE 'tpmon|cpif_tpmon' | tail -n 30 || echo "(無相關 log)"
+EOF
+```
+
+預期結果：`dirty_writeback_centisecs` 顯示 `1500`，且 `dmesg` 不再出現 CPU/INT/MIF `tpmon` 升頻項目。
+
+### 驗證紀錄
+
+- 全部 `14` 個 `patches/common/*.patch` 與 `17` 個 `patches/pixel/*.patch` 皆已透過 `git am --3way` 乾淨套用至鎖定的 GrapheneOS 上游 `23ac7980cc59f8953593688735f2dee4df035509` 與 `dfa8e70a254bd49b2570413531243d4fbde07dc6`，並通過 `git diff --check`。
+- 已確認 `teo.c` 保留 `EXPORT_SYMBOL_GPL(teo_cpu_get_util_threshold)`／`EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold)` 且無 `recent_idx`／`utilized` 殘留。
+
+---
+
 ## [2026-12-28] 正式初版（`v6.1.196-17-qpr2-20261226`）
 
 ### 摘要

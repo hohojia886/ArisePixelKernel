@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ArisePixelKernel <noreply@localhost>
+Date: Wed, 30 Dec 2026 12:23:10 +0000
+Subject: [PATCH] soc: google: sched_pixel lower-OPP preference and MCT
+ double-stop fix
+
+Pack P2 + Pack P3 (pixel):
+- In sched_pixel get_next_freq(), prefer the next lower OPP when the
+  clamped raw target frequency exceeds it by less than 15% of the step
+  to the upper OPP (guarded for policy->freq_table, idx >= 0, underflow,
+  and division by zero; zero new KMI exports).
+- In exynos4_mct_tick_isr() (Sultan 446b141e0a), remove the redundant
+  conditional exynos4_mct_tick_stop(mevt, 0) immediately before the
+  unconditional stop.
+---
+ .../soc/gs/drivers/clocksource/exynos_mct.c   |  3 ---
+ .../soc/google/vh/kernel/sched/cpufreq_gov.c  | 24 +++++++++++++++++++
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/private/google-modules/soc/gs/drivers/clocksource/exynos_mct.c b/private/google-modules/soc/gs/drivers/clocksource/exynos_mct.c
+index 0676443..d9ea748 100644
+--- a/private/google-modules/soc/gs/drivers/clocksource/exynos_mct.c
++++ b/private/google-modules/soc/gs/drivers/clocksource/exynos_mct.c
+@@ -426,9 +426,6 @@ static irqreturn_t exynos4_mct_tick_isr(int irq, void *dev_id)
+ 	 * Mct would generate interrupt periodically
+ 	 * without explicit stopping.
+ 	 */
+-	if (!clockevent_state_periodic(&mevt->evt))
+-		exynos4_mct_tick_stop(mevt, 0);
+-
+ 	exynos4_mct_tick_stop(mevt, 0);
+ 
+ 	evt->event_handler(evt);
+diff --git a/private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c b/private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
+index 9e99991..1959eac 100644
+--- a/private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
++++ b/private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
+@@ -699,6 +699,30 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
+ 
+ 	freq = cpufreq_driver_resolve_freq(policy, freq);
+ 
++	/*
++	 * Prefer the next lower OPP when the clamped raw target frequency only
++	 * exceeds it by less than 15% of the step to the upper OPP.
++	 * sched_pixel already applies utilization headroom before this point,
++	 * so avoiding tiny boundary crossings saves V^2*f power with minimal
++	 * impact on responsiveness.
++	 */
++	if (policy->freq_table) {
++		unsigned int raw_freq = clamp_val(sg_policy->cached_raw_freq,
++						  policy->min, policy->max);
++		unsigned int h_freq, l_freq = freq;
++		int idx;
++
++		idx = cpufreq_frequency_table_target(policy, raw_freq,
++						     CPUFREQ_RELATION_H);
++		if (idx >= 0) {
++			h_freq = policy->freq_table[idx].frequency;
++			if (h_freq < l_freq && raw_freq > h_freq &&
++			    mult_frac(100, raw_freq - h_freq,
++				      l_freq - h_freq) < 15)
++				freq = h_freq;
++		}
++	}
++
+ 	/* Workaround a bug in GKI where we can escape policy limits */
+ 	freq = clamp_val(freq, policy->min, policy->max);
+ 
+-- 
+2.56.1
+
