@@ -1,0 +1,161 @@
+name: CI Lint & Hygiene
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Scripts, patches & docs checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Shell syntax & ShellCheck
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          SCRIPTS=(
+            scripts/apply-patches.sh
+            scripts/check-upstream.sh
+            scripts/preflight-device-check.sh
+            packaging/make-zip.sh
+          )
+          for f in "${SCRIPTS[@]}"; do
+            bash -n "$f"
+          done
+          shellcheck -S warning -x "${SCRIPTS[@]}"
+
+          # Render a dummy anykernel.sh and validate shell syntax
+          python3 - <<'PY'
+          import os, re, tempfile, subprocess
+          with open("packaging/anykernel.sh.in", "r", encoding="utf-8") as f:
+              txt = f.read()
+          repls = {
+              "@DEVICE_TARGET@": "shusky",
+              "@DEVICE_LABEL@": "Pixel 8 / Pixel 8 Pro (zuma)",
+              "@DEVICE_PROPERTIES@": "device.name1=husky",
+              "@HW_CASE@": "husky|shiba|shusky|zuma",
+              "@KVER@": "6.1.196",
+              "@KMAJOR@": "6.1",
+              "@KMI_VERSION@": "android14-6.1",
+              "@RELEASE_ID@": "17-qpr2-20261226",
+          }
+          for k, v in repls.items():
+              assert k in txt, f"Missing placeholder {k}"
+              txt = txt.replace(k, v)
+          leftover = re.findall(r"@[A-Z0-9_]+@", txt)
+          assert not leftover, f"Unreplaced placeholders: {leftover}"
+          with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as tf:
+              tf.write(txt)
+              tmp_path = tf.name
+          try:
+              subprocess.run(["bash", "-n", tmp_path], check=True)
+          finally:
+              os.unlink(tmp_path)
+          print("OK: dummy-rendered anykernel.sh passed bash -n")
+          PY
+
+      - name: Python syntax & manifest consistency
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/verify-full-kernel.py
+          source ./upstream.env
+          source ./packaging/tools.env
+
+          for var in \
+            PIXEL_KERNEL_PROJECT PIXEL_KERNEL_REPO PIXEL_KERNEL_BRANCH \
+            PIXEL_KERNEL_TAG PIXEL_KERNEL_SHA \
+            COMMON_KERNEL_OWNER_REPO COMMON_KERNEL_REPO COMMON_KERNEL_SHA \
+            ANDROID_RELEASE_LABEL KMI_VERSION KSUN_REPO KSUN_TAG KSUN_SHA \
+            AK3_COMMIT AK3_URL AK3_SHA256 \
+            MAGISK_VERSION MAGISK_URL MAGISK_SHA256 \
+            KSUD_VERSION KSUD_ARM64_URL KSUD_ARM64_SHA256 KSUD_X64_URL KSUD_X64_SHA256 \
+            HTTOOLS_VERSION HTTOOLS_URL HTTOOLS_SHA256 \
+            LPTOOLS_VERSION LPTOOLS_URL LPTOOLS_SHA256 \
+            FEC_VERSION FEC_URL FEC_SHA256 \
+            SNAPSHOTUPDATER_VERSION SNAPSHOTUPDATER_URL SNAPSHOTUPDATER_SHA256; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Required manifest variable '$var' is empty"
+              exit 1
+            fi
+          done
+
+          if [ "$KSUN_TAG" != "$KSUD_VERSION" ]; then
+            echo "::error::KSUN_TAG ($KSUN_TAG) != KSUD_VERSION ($KSUD_VERSION)"
+            exit 1
+          fi
+          echo "OK: Python syntax and manifests verified (KSUN=$KSUN_TAG, Magisk=$MAGISK_VERSION)"
+
+      - name: Patch numbering, headers & whitespace hygiene
+        run: |
+          python3 - <<'PY'
+          import glob, os, sys
+          errors = []
+          for folder in ("patches/common", "patches/pixel"):
+              files = sorted(glob.glob(f"{folder}/*.patch"))
+              if not files:
+                  errors.append(f"No patches found in {folder}")
+                  continue
+              for idx, path in enumerate(files, 1):
+                  base = os.path.basename(path)
+                  prefix = base.split("-", 1)[0]
+                  expected = f"{idx:04d}"
+                  if prefix != expected:
+                      errors.append(f"{path}: expected prefix {expected}, got {prefix}")
+                  with open(path, "r", encoding="utf-8", errors="replace") as f:
+                      txt = f.read()
+                  if not txt.startswith("From "):
+                      errors.append(f"{path}: missing leading 'From ' mbox header")
+                  if "\nSubject: " not in txt:
+                      errors.append(f"{path}: missing 'Subject: ' header")
+                  if "\ndiff --git " not in txt:
+                      errors.append(f"{path}: missing 'diff --git ' section")
+                  for lineno, line in enumerate(txt.splitlines(), 1):
+                      if line.startswith("+") and not line.startswith("+++") and line.rstrip(" \t") != line:
+                          errors.append(f"{path}:{lineno}: trailing whitespace on added line")
+          if errors:
+              for e in errors[:30]:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print("OK: All patch sequences, headers, and whitespace checks passed")
+          PY
+
+      - name: Docs & workflow UTC hygiene
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, sys
+          targets = sorted(
+              glob.glob("README*.md")
+              + glob.glob("CHANGELOG*.md")
+              + glob.glob(".github/workflows/*.yml")
+          )
+          banned = [
+              ("Taiwan time", re.compile(r"台灣時間|臺灣時間|台北|臺北")),
+              ("UTC+8", re.compile(r"UTC\+8")),
+              ("CST/TST timezone", re.compile(r"\b(?:CST|TST)\b")),
+              ("Pack 2E", re.compile(r"Pack 2E")),
+          ]
+          errors = []
+          for path in targets:
+              if os.path.basename(path) == "ci-lint.yml":
+                  continue
+              with open(path, "r", encoding="utf-8") as f:
+                  for lineno, line in enumerate(f, 1):
+                      for label, pat in banned:
+                          if pat.search(line):
+                              errors.append(f"{path}:{lineno}: disallowed {label} reference: {line.strip()}")
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"OK: Docs & workflow hygiene passed ({len(targets)} files checked)")
+          PY

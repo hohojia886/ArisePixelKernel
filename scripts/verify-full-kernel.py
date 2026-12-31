@@ -176,6 +176,9 @@ PAGE_SIZE = 4096
 
 
 def fail(msg: str) -> None:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        escaped = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error::{escaped}", flush=True)
     print(f"FAIL: {msg}", file=sys.stderr)
     raise SystemExit(1)
 
@@ -903,6 +906,9 @@ def verify_zip(
             "/sdcard/Download/init_boot.img",
             "exists .backup/.magisk",
             "exists kernelsu.ko",
+            "os_patch_level=",
+            "Security patch mismatch:",
+            "boot-stock.img",
             f'!= "{expected_kmajor}"',
             f'!= "{expected_kver}"',
         ]:
@@ -946,6 +952,111 @@ def verify_stock_rom_selinux_compat(kernel_tree: str) -> None:
     print(
         "OK: Stock ROM SELinux compatibility verified "
         "(no GrapheneOS policy type requirements or grapheneos_flags)"
+    )
+
+
+def _find_symvers_paths(kernel_tree: str, dist_dir: str | None) -> list[str]:
+    candidates: list[str] = []
+    if dist_dir:
+        candidates.extend([
+            os.path.join(dist_dir, "Module.symvers"),
+            os.path.join(dist_dir, "vmlinux.symvers"),
+        ])
+    candidates.extend([
+        os.path.join(kernel_tree, "bazel-bin/common/ack/kernel_aarch64/Module.symvers"),
+        os.path.join(kernel_tree, "bazel-bin/common/ack/kernel_aarch64/vmlinux.symvers"),
+        os.path.join(kernel_tree, "bazel-bin/common/kernel_aarch64/Module.symvers"),
+        os.path.join(kernel_tree, "bazel-bin/common/kernel_aarch64/vmlinux.symvers"),
+    ])
+    found = [p for p in candidates if os.path.isfile(p)]
+    if found:
+        return found
+
+    matches: list[str] = []
+    for root in ("bazel-bin", "out"):
+        base = os.path.join(kernel_tree, root)
+        if os.path.isdir(base):
+            for fname in ("Module.symvers", "vmlinux.symvers"):
+                matches.extend(glob.glob(os.path.join(base, "**", fname), recursive=True))
+    matches = [p for p in matches if os.path.isfile(p)]
+    matches.sort(key=lambda p: (0 if "common" in p else 1, 0 if p.endswith("vmlinux.symvers") else 1, p))
+    return matches
+
+
+def verify_power_pack_and_kmi(kernel_tree: str, dist_dir: str | None) -> None:
+    """Verify P1-P4 source markers and built TEO KMI exports required by vh_sched."""
+    source_checks = [
+        (
+            "common/ack/mm/page-writeback.c",
+            ["dirty_writeback_interval = 15 * 100;"],
+            [],
+        ),
+        (
+            "common/ack/mm/list_lru.c",
+            ["!list_lru_memcg_aware(lru) || idx < 0"],
+            [],
+        ),
+        (
+            "common/ack/drivers/cpuidle/governors/teo.c",
+            [
+                "EXPORT_SYMBOL_GPL(teo_cpu_get_util_threshold)",
+                "EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold)",
+            ],
+            ["recent_idx"],
+        ),
+        (
+            "private/google-modules/radio/samsung/s5300/cpif_tp_monitor.c",
+            ["case TPMON_TARGET_CPU_CL2_MAX:"],
+            [],
+        ),
+        (
+            "private/google-modules/radio/samsung/s5400/cpif_tp_monitor.c",
+            ["case TPMON_TARGET_CPU_CL2_MAX:"],
+            [],
+        ),
+        (
+            "private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c",
+            ["lower_freq"],
+            [],
+        ),
+    ]
+    for rel_path, required_tokens, banned_tokens in source_checks:
+        full_path = os.path.join(kernel_tree, rel_path)
+        if not os.path.isfile(full_path):
+            fail(f"Missing P1-P4 verification target: {full_path}")
+        with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        for token in required_tokens:
+            if token not in content:
+                fail(f"P1-P4 regression: required token {token!r} missing from {rel_path}")
+        for token in banned_tokens:
+            if token in content:
+                fail(f"P1-P4 regression: banned token {token!r} found in {rel_path}")
+
+    symvers_paths = _find_symvers_paths(kernel_tree, dist_dir)
+    if not symvers_paths:
+        fail(f"Missing Module.symvers / vmlinux.symvers under {kernel_tree} (or dist dir)")
+
+    required_exports = {
+        "teo_cpu_get_util_threshold",
+        "teo_cpu_set_util_threshold",
+    }
+    exported: set[str] = set()
+    for sym_path in symvers_paths:
+        with open(sym_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    exported.add(parts[1])
+    missing_exports = sorted(required_exports - exported)
+    if missing_exports:
+        fail(
+            f"TEO KMI regression: missing exported symbol(s) {missing_exports} "
+            f"in symvers ({symvers_paths})"
+        )
+    print(
+        f"OK: P1-P4 source markers and TEO KMI exports verified "
+        f"({', '.join(sorted(required_exports))} via {symvers_paths[0]})"
     )
 
 
@@ -995,21 +1106,27 @@ def main() -> None:
     parser.add_argument("--kernel-tree", default=None, help="Path to GrapheneOS kernel_pixel_6.1 workspace")
     parser.add_argument("--dist-dir", default=None, help="Path to out/<device>/dist directory")
     parser.add_argument("--ksu-ko", default=None, help="Path to standalone kernelsu.ko LKM artifact")
+    parser.add_argument("--write-krel", default=None, help="Optional path to write verified kernel.release")
     args = parser.parse_args()
 
     kmajor = ".".join(args.expected_kver.split(".")[:2])
     kmi = args.kmi or f"android14-{kmajor}"
 
     expected_rel = None
+    dist_abs = os.path.abspath(args.dist_dir) if args.dist_dir else None
     if args.kernel_tree:
         tree = os.path.abspath(args.kernel_tree)
         verify_stock_rom_selinux_compat(tree)
-        verify_config(tree, args.device, os.path.abspath(args.dist_dir) if args.dist_dir else None)
+        verify_config(tree, args.device, dist_abs)
+        verify_power_pack_and_kmi(tree, dist_abs)
         expected_rel = verify_release(tree, args.expected_kver, args.device)
+        if args.write_krel and expected_rel:
+            with open(os.path.abspath(args.write_krel), "w", encoding="utf-8") as kf:
+                kf.write(expected_rel + "\n")
 
-    if args.dist_dir:
+    if dist_abs:
         verify_dist_dir(
-            os.path.abspath(args.dist_dir),
+            dist_abs,
             expected_rel,
             device=args.device,
         )
@@ -1019,7 +1136,7 @@ def main() -> None:
         verify_ksu_lkm_module(
             ksu_ko_abs,
             expected_rel,
-            os.path.abspath(args.dist_dir) if args.dist_dir else None,
+            dist_abs,
         )
 
     verify_zip(
@@ -1027,7 +1144,7 @@ def main() -> None:
         args.device,
         args.expected_kver,
         os.path.abspath(args.magiskboot) if args.magiskboot else None,
-        os.path.abspath(args.dist_dir) if args.dist_dir else None,
+        dist_abs,
         expected_rel=expected_rel,
         ksu_ko=ksu_ko_abs,
         ksud=os.path.abspath(args.ksud) if args.ksud else None,

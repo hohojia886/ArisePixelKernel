@@ -32,9 +32,15 @@ on:
         description: "Force build and publish even if a release already exists for this upstream commit"
         type: boolean
         default: false
+      release_notes:
+        description: "Optional extra release note highlight included under What's Changed"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: apk-release-${{ github.ref }}
@@ -48,4 +54,5 @@ jobs:
       source_mode: ${{ inputs.source_mode || 'latest_tag' }}
       publish_release: ${{ inputs.publish_release != false }}
       force_build: ${{ inputs.force_build == true }}
+      release_notes: ${{ inputs.release_notes || '' }}
     secrets: inherit

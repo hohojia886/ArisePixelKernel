@@ -88,13 +88,14 @@ TAG_RE = re.compile(r"^(20\d{6})(\d{2})$")
 UA = "ArisePixelKernel-CI/1.0"
 
 
-def http_get_text(url: str) -> str:
+def http_get_text_with_headers(url: str) -> tuple[str, dict[str, str]]:
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     last_exc = None
     for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.read().decode("utf-8")
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.read().decode("utf-8"), headers
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
@@ -110,8 +111,42 @@ def http_get_text(url: str) -> str:
     raise SystemExit(f"ERROR: Failed fetching {url}: {last_exc}")
 
 
+def http_get_text(url: str) -> str:
+    body, _ = http_get_text_with_headers(url)
+    return body
+
+
+def http_get_json_with_headers(url: str) -> tuple[object, dict[str, str]]:
+    body, headers = http_get_text_with_headers(url)
+    return json.loads(body), headers
+
+
 def http_get_json(url: str):
     return json.loads(http_get_text(url))
+
+
+def fetch_all_tags(encoded_project: str, max_pages: int = 20) -> list[dict]:
+    all_tags: list[dict] = []
+    page = 1
+    while page <= max_pages:
+        tags_url = (
+            f"https://gitlab.com/api/v4/projects/{encoded_project}"
+            f"/repository/tags?per_page=100&page={page}"
+        )
+        batch, headers = http_get_json_with_headers(tags_url)
+        if not isinstance(batch, list):
+            raise SystemExit(f"ERROR: Unexpected tags response payload on page {page}")
+        all_tags.extend(batch)
+        next_page_raw = headers.get("x-next-page", "").strip()
+        if not next_page_raw:
+            break
+        if not next_page_raw.isdigit():
+            raise SystemExit(f"ERROR: Invalid X-Next-Page header: {next_page_raw!r}")
+        next_page = int(next_page_raw)
+        if next_page <= page:
+            break
+        page = next_page
+    return all_tags
 
 
 def canonical_date_tag(tag_name: str) -> tuple[str, str]:
@@ -167,12 +202,8 @@ else:
         f"https://gitlab.com/api/v4/projects/{encoded_project}"
         f"/repository/commits?ref_name={encoded_branch}&per_page=50"
     )
-    tags_url = (
-        f"https://gitlab.com/api/v4/projects/{encoded_project}"
-        f"/repository/tags?per_page=100"
-    )
     commits = http_get_json(commits_url)
-    tags = http_get_json(tags_url)
+    tags = fetch_all_tags(encoded_project)
     if not commits:
         raise SystemExit(f"ERROR: No commits returned for branch '{branch}' on {pixel_project}")
 

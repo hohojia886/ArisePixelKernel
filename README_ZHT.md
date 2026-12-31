@@ -36,7 +36,7 @@ ArisePixelKernel 是專為執行原廠 Android 17 QPR2 的 Google Pixel 8 與 Pi
 
 - **已經安裝 KernelSU-Next（LKM 模式）：** 不需要額外動作，刷入時會自動原地更新成對應新核心的版本。
 - **正在使用 Magisk：** 會自動偵測並保留原狀，不會覆蓋。
-- **尚未 Root（僅限 OrangeFox Recovery 環境）：** 在未 Root 狀態下無法使用 Kernel Flasher，只能透過 **OrangeFox Recovery** 刷入本核心，且預設會維持未 Root。如果想在刷入核心的同時一併取得 KernelSU-Next Root，只要先將對應當月版本的原廠 `init_boot.img` 放到 `/sdcard/init_boot.img` 或 `/sdcard/Download/init_boot.img`，在 OrangeFox Recovery 刷入本核心時就會自動修補並刷入，且**不會刪除**你的原始檔案。
+- **尚未 Root（僅限 OrangeFox Recovery 環境）：** 在未 Root 狀態下無法使用 Kernel Flasher，只能透過 **OrangeFox Recovery** 刷入本核心，且預設會維持未 Root。如果想在刷入核心的同時一併取得 KernelSU-Next Root，只要先將對應當月版本的原廠 `init_boot.img` 放到 `/sdcard/init_boot.img` 或 `/sdcard/Download/init_boot.img`，在 OrangeFox Recovery 刷入本核心時就會自動修補並刷入，且**不會刪除**你的原始檔案。若不小心遺留舊月份的 `init_boot.img`，刷入時會在修改任何分區前自動安全中止。
 - **需要手動取得 `kernelsu.ko`？** 一般人基本完全用不到，因為刷機時已經自動處理好了；如果未來有需要手動修補 `init_boot.img`，直接解壓縮下載的刷機 ZIP 檔就能在裡面拿到對應的 `kernelsu.ko`。
 
 ## 每月系統更新與還原原廠

@@ -54,6 +54,46 @@ Preserve or explicitly re-evaluate these invariants before modifying patches, co
 
 ---
 
+## [2026-12-31] KernelSU-Next v3.5.0, Magisk v31.1 & CI/Packaging Hardening
+
+### Summary
+
+Upgrades the isolated out-of-tree **KernelSU-Next LKM and `ksud` from `v3.4.2` to `v3.5.0`** (including `preinit/blob.S` support in Kleaf `BUILD.bazel`), updates Magisk packaging tools from pre-release `v31.0` to stable **`v31.1`**, and hardens upstream tracking, `init_boot` patching safety, Release notes generation, CI linting, failure alerting, and P1–P4 / TEO KMI regression verification.
+
+### Changes
+
+#### `upstream.env` & `packaging/tools.env`
+- **KernelSU-Next `v3.4.2` → `v3.5.0`:**
+  - `KSUN_SHA`: `11c5ff88ed5da6dde1ffef055335352a37c36ae6`
+  - `KSUD_ARM64_SHA256`: `05a4ba16c81a52253bbcfcfb6787aa1a225d6f1fb58450dc57447893557ac647`
+  - `KSUD_X64_SHA256`: `63a46303c90a39b7588eecd3dbb53c48232d3015d08650c7b2072e6b82981247`
+- **Magisk `v31.0` → `v31.1` (stable):**
+  - `MAGISK_SHA256`: `89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7` (extracts `magiskboot`, `busybox`, `magiskpolicy`).
+- Removed unused dead variables `COMMON_KERNEL_BRANCH`, `EXPECTED_KVER`, and `KMAJOR` from `upstream.env` (kernel versions are resolved dynamically by `scripts/check-upstream.sh`).
+
+#### `packaging/anykernel.sh.in`
+- Inspects active `init_boot` first and parses `os_version=` / `os_patch_level=` from `magiskboot unpack -h` `header`.
+- When Priority 1 finds a user-placed `init_boot.img` on `/sdcard` or `/sdcard/Download`, verifies its OS version and security patch level match the active `init_boot` partition; aborts safely before modifying any partition if mismatched (prevents accidentally flashing a stale previous-month `init_boot.img`).
+- Preserves first-time `boot-stock.img` and untouched-stock `init_boot-stock.img` backups once alongside per-flash `*-before.img` backups.
+
+#### `scripts/`
+- **`scripts/check-upstream.sh`:** follows GitLab `X-Next-Page` pagination in `fetch_all_tags()` (handles >100 tags across multiple QPR branches).
+- **`scripts/apply-patches.sh`:** emits escaped GitHub Actions `::error::` annotations on `git am --3way` or post-patch dirty failures (`--ignore-submodules=all` retained).
+- **`scripts/preflight-device-check.sh`:** adds `init_boot` to the read-only partition size query.
+- **`scripts/verify-full-kernel.py`:** emits `::error::` annotations in `fail()` when `GITHUB_ACTIONS=true`; adds `--write-krel` to hand the verified `kernel.release` back to CI without hardcoded paths; adds `verify_power_pack_and_kmi()` checking P1–P4 source markers and built `Module.symvers`/`vmlinux.symvers` exports (`teo_cpu_get_util_threshold`, `teo_cpu_set_util_threshold`); asserts new `anykernel.sh` safety snippets (`os_patch_level=`, `Security patch mismatch:`, `boot-stock.img`).
+
+#### `.github/workflows/`
+- **`_build-pixel.yml`:** includes `"**/*.S"` in generated KernelSU-Next `BUILD.bazel` `srcs` for `v3.5.0` `preinit/blob.S`; uses `--write-krel`; gives `-bN` force-build Releases distinct titles (`· bN`); auto-extracts the latest `CHANGELOG.md` heading + `### Summary` (plus optional `release_notes` input) into Release Notes; notes `KernelSU-Next v3.5.0 (LKM)` in Root note and Build Metadata; adds `notify_failure` job to open/comment a tracking issue if a scheduled run fails.
+- **`release.yml`:** adds `issues: write` permission and optional `release_notes` dispatch input.
+- **`ci-lint.yml` (new):** fast push/PR checks for `bash -n`, `shellcheck -S warning -x`, dummy-rendered `anykernel.sh` syntax, `py_compile`, manifest completeness (`KSUN_TAG == KSUD_VERSION`), patch numbering/headers/whitespace, and UTC-only docs hygiene.
+
+### Verification
+
+- Verified `KernelSU-Next v3.5.0` `ksud` + `Magisk v31.1` `magiskboot` against `verify_ksud_init_boot_patch()` (stock + in-place re-patch) and header preservation (`os_version=17.0.0`, `os_patch_level=2026-12`).
+- Local checks: `shellcheck`, `bash -n`, `py_compile`, `check-upstream.sh` (`latest_tag` + `pinned`), release-notes extraction test, `anykernel.sh` mismatch guard test, `verify_power_pack_and_kmi()` mock test, and `git diff --check`.
+
+---
+
 ## [2026-12-30] Power Efficiency Pack (P1–P4)
 
 ### Summary
@@ -98,6 +138,8 @@ Expected: `dirty_writeback_centisecs` prints `1500`, and no CPU/INT/MIF `tpmon` 
 
 - All `14` `patches/common/*.patch` and `17` `patches/pixel/*.patch` applied cleanly via `git am --3way` against pinned GrapheneOS `23ac7980cc59f8953593688735f2dee4df035509` and `dfa8e70a254bd49b2570413531243d4fbde07dc6` with clean `git diff --check`.
 - Verified `teo.c` preserves `EXPORT_SYMBOL_GPL(teo_cpu_get_util_threshold)` / `EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold)` and removes all `recent_idx` / `utilized` leftovers.
+- CI run `52749365224` green (`26m52s`), published Release `v6.1.196-17-qpr2-20261226-b2` (`shusky` ZIP `sha256:d7159dfd302300f4e1231517e9a71d990409f9c1bc5c15104787d1f9c7f78b96`, `caimito` ZIP `sha256:eaa826b361ff1444f619ef8febab37660d8e049e46dff5be48732ce75bf22bd7`).
+- Physical verification PASS on Pixel 9 Pro XL (`komodo`, `6.1.196-android14-11-g42a2b53b7d2f`): flat `syna_touch.ko` (`567080` B), `eh_comp_thread` `SCH=1/RTPRIO=1/PSR=0`, `dhd_dpc` `SCH=0/PSR=1`, `eh_compress` IRQ `189` (`15472`), `eh_error` `0`, `bbr3`/`bbr`, `watermark_boost_factor=0`, `dirty_writeback_centisecs=1500`, `veritymode=enforcing`, `tpmon` limited to RPS/GRO/PCIE_LP=1/IRQ_0 (no CPU/INT/MIF boosts), 53 `/dev/acd-*` nodes with `acd-logging`/`acd-debug` absent, normal `AHal::AocDspModeAdapter` logs only, OrangeFox R12 touch OK. Pixel 8 Pro (`husky`) verification pending.
 
 ---
 

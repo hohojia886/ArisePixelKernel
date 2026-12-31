@@ -54,6 +54,46 @@
 
 ---
 
+## [2026-12-31] 升級 KernelSU-Next v3.5.0、Magisk v31.1 與打包／CI 強化
+
+### 摘要
+
+將獨立樹外建置的 **KernelSU-Next LKM 與 `ksud` 由 `v3.4.2` 升級至 `v3.5.0`**（於 Kleaf `BUILD.bazel` 補上 `preinit/blob.S` 所需的 `**/*.S`），將 Magisk 打包工具由預覽版 `v31.0` 升級至穩定版 **`v31.1`**，並強化上游標籤分頁、`init_boot` 安全修補層級防呆、Release Notes 自動摘錄、CI 靜態檢查、排程失敗通知與 P1–P4 / TEO KMI 防回歸驗證。
+
+### 變更內容
+
+#### `upstream.env` 與 `packaging/tools.env`
+- **KernelSU-Next `v3.4.2` → `v3.5.0`：**
+  - `KSUN_SHA`：`11c5ff88ed5da6dde1ffef055335352a37c36ae6`
+  - `KSUD_ARM64_SHA256`：`05a4ba16c81a52253bbcfcfb6787aa1a225d6f1fb58450dc57447893557ac647`
+  - `KSUD_X64_SHA256`：`63a46303c90a39b7588eecd3dbb53c48232d3015d08650c7b2072e6b82981247`
+- **Magisk `v31.0` → `v31.1`（穩定版）：**
+  - `MAGISK_SHA256`：`89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7`（擷取 `magiskboot`、`busybox`、`magiskpolicy`）。
+- 移除 `upstream.env` 中未使用的 `COMMON_KERNEL_BRANCH`、`EXPECTED_KVER` 與 `KMAJOR`（核心版本改由 `scripts/check-upstream.sh` 動態解析）。
+
+#### `packaging/anykernel.sh.in`
+- 優先檢查目前系統的 `init_boot`，並從 `magiskboot unpack -h` 的 `header` 解析 `os_version=` 與 `os_patch_level=`。
+- Priority 1 偵測到使用者放在 `/sdcard` 或 `/sdcard/Download` 的 `init_boot.img` 時，會比對其 Android 版本與安全性修補層級是否與手機現行分區相符；若不一致，於寫入任何分區前直接安全中止，避免誤刷舊月份的 `init_boot.img`。
+- 除每次刷入前備份 `*-before.img` 外，首次刷機另行保留 `boot-stock.img` 與（若原本為未修改原廠）`init_boot-stock.img`。
+
+#### `scripts/`
+- **`scripts/check-upstream.sh`：** 新增 `fetch_all_tags()` 追蹤 GitLab `X-Next-Page` 分頁（避免未來標籤超過 100 個時遺漏）。
+- **`scripts/apply-patches.sh`：** 於 `git am --3way` 失敗或套用後工作樹髒污時輸出 GitHub Actions `::error::` 標註（維持 `--ignore-submodules=all`）。
+- **`scripts/preflight-device-check.sh`：** 唯讀分區大小查詢新增 `init_boot`。
+- **`scripts/verify-full-kernel.py`：** `GITHUB_ACTIONS=true` 時由 `fail()` 輸出 `::error::` 標註；新增 `--write-krel` 將已驗證的 `kernel.release` 傳回 CI；新增 `verify_power_pack_and_kmi()` 檢查 P1–P4 原始碼特徵與 `Module.symvers`/`vmlinux.symvers` 內的 `teo_cpu_get_util_threshold`、`teo_cpu_set_util_threshold` 匯出；並於 `anykernel.sh` 斷言 `os_patch_level=`、`Security patch mismatch:` 與 `boot-stock.img`。
+
+#### `.github/workflows/`
+- **`_build-pixel.yml`：** 產生的 KernelSU-Next `BUILD.bazel` `srcs` 加入 `"**/*.S"` 以支援 `v3.5.0` 的 `preinit/blob.S`；改用 `--write-krel`；`-bN` 強制建置版標題補上 `· bN` 後綴區分；自動擷取最新 `CHANGELOG.md` 標題與 `### Summary`（另支援選填 `release_notes` 輸入）放進 Release 內文；於 Root 說明與 Build Metadata 明確註記 `KernelSU-Next v3.5.0 (LKM)`；新增 `notify_failure` job 於排程失敗時自動開啟或回覆追蹤 Issue。
+- **`release.yml`：** 新增 `issues: write` 權限與選填 `release_notes` 手動觸發輸入。
+- **`ci-lint.yml`（新增）：** 於 `push`／`pull_request` 快速檢查 `bash -n`、`shellcheck -S warning -x`、虛擬渲染 `anykernel.sh` 語法、`py_compile`、工具清單完整性（`KSUN_TAG == KSUD_VERSION`）、修補檔編號／標頭／尾端空白，以及文件僅使用 UTC 的規範。
+
+### 驗證紀錄
+
+- 已實測 `KernelSU-Next v3.5.0` `ksud` 搭配 `Magisk v31.1` `magiskboot` 通過 `verify_ksud_init_boot_patch()`（含原廠修補與原地重修補），並確認完整保留 `os_version=17.0.0`、`os_patch_level=2026-12` 標頭。
+- 本地驗證項目：`shellcheck`、`bash -n`、`py_compile`、`check-upstream.sh`（`latest_tag` 與 `pinned`）、Release Notes 摘錄測試、`anykernel.sh` 版本不符防呆測試、`verify_power_pack_and_kmi()` 模擬測試與 `git diff --check`。
+
+---
+
 ## [2026-12-30] 極致省電最佳化組合（P1–P4）
 
 ### 摘要
@@ -98,6 +138,8 @@ EOF
 
 - 全部 `14` 個 `patches/common/*.patch` 與 `17` 個 `patches/pixel/*.patch` 皆已透過 `git am --3way` 乾淨套用至鎖定的 GrapheneOS 上游 `23ac7980cc59f8953593688735f2dee4df035509` 與 `dfa8e70a254bd49b2570413531243d4fbde07dc6`，並通過 `git diff --check`。
 - 已確認 `teo.c` 保留 `EXPORT_SYMBOL_GPL(teo_cpu_get_util_threshold)`／`EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold)` 且無 `recent_idx`／`utilized` 殘留。
+- CI run `52749365224` 建置成功（`26m52s`），已發布 Release `v6.1.196-17-qpr2-20261226-b2`（`shusky` ZIP `sha256:d7159dfd302300f4e1231517e9a71d990409f9c1bc5c15104787d1f9c7f78b96`、`caimito` ZIP `sha256:eaa826b361ff1444f619ef8febab37660d8e049e46dff5be48732ce75bf22bd7`）。
+- 已於 Pixel 9 Pro XL（`komodo`，`6.1.196-android14-11-g42a2b53b7d2f`）實測通過：扁平 `syna_touch.ko`（`567080` B）、`eh_comp_thread` `SCH=1/RTPRIO=1/PSR=0`、`dhd_dpc` `SCH=0/PSR=1`、`eh_compress` IRQ `189`（`15472`）、`eh_error` `0`、`bbr3`/`bbr`、`watermark_boost_factor=0`、`dirty_writeback_centisecs=1500`、`veritymode=enforcing`、`tpmon` 僅保留 RPS/GRO/PCIE_LP=1/IRQ_0（無 CPU/INT/MIF 升頻）、53 個 `/dev/acd-*` 節點且無 `acd-logging`/`acd-debug`、僅正常 `AHal::AocDspModeAdapter` 日誌、OrangeFox R12 觸控正常。Pixel 8 Pro（`husky`）待實測。
 
 ---
 

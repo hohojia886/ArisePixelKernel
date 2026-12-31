@@ -36,7 +36,7 @@ For full technical details, patch lists, design notes, and developer verificatio
 
 - **Already using KernelSU-Next (LKM)?** Nothing extra to do — flashing automatically updates it in place to match the new kernel.
 - **Using Magisk?** Detected automatically and left untouched.
-- **Not rooted (OrangeFox Recovery only):** Without root you cannot use Kernel Flasher — you must flash via **OrangeFox Recovery**, and your phone stays unrooted by default. If you want to gain KernelSU-Next root at the same time, place a clean stock `init_boot.img` matching your current monthly build at `/sdcard/init_boot.img` or `/sdcard/Download/init_boot.img` before flashing in OrangeFox Recovery; it will be patched and flashed automatically without deleting your original file.
+- **Not rooted (OrangeFox Recovery only):** Without root you cannot use Kernel Flasher — you must flash via **OrangeFox Recovery**, and your phone stays unrooted by default. If you want to gain KernelSU-Next root at the same time, place a clean stock `init_boot.img` matching your current monthly build at `/sdcard/init_boot.img` or `/sdcard/Download/init_boot.img` before flashing in OrangeFox Recovery; it will be patched and flashed automatically without deleting your original file. If an outdated `init_boot.img` from an earlier month is accidentally left behind, flashing automatically stops before changing any partition.
 - **Need `kernelsu.ko` manually?** Most users never need this, since flashing handles everything automatically. If you ever want to patch `init_boot.img` by hand, simply open the downloaded flashable ZIP and extract `kernelsu.ko` from inside it.
 
 ## Monthly System Updates & Returning to Stock

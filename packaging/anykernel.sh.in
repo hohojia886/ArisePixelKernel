@@ -153,6 +153,8 @@ _inspect_init_boot() {
   IB_VALID=0;
   IB_IS_MAGISK=0;
   IB_IS_KSU=0;
+  IB_OS_VER="";
+  IB_OS_PATCH="";
   local magic="";
   magic=$("$bb" head -c 8 "$target" 2>/dev/null);
   if [ "$magic" != "ANDROID!" ]; then
@@ -171,6 +173,12 @@ _inspect_init_boot() {
   if [ ! -s "$AKHOME/ib_inspect/ramdisk.cpio" ]; then
     rm -rf "$AKHOME/ib_inspect";
     return 1;
+  fi;
+  if [ -f "$AKHOME/ib_inspect/header" ]; then
+    IB_OS_VER=$("$bb" sed -n 's/^os_version=//p' "$AKHOME/ib_inspect/header" 2>/dev/null \
+      | "$bb" head -n1 | "$bb" tr -d '\r[:space:]');
+    IB_OS_PATCH=$("$bb" sed -n 's/^os_patch_level=//p' "$AKHOME/ib_inspect/header" 2>/dev/null \
+      | "$bb" head -n1 | "$bb" tr -d '\r[:space:]');
   fi;
   if "$AKHOME/tools/magiskboot" cpio "$AKHOME/ib_inspect/ramdisk.cpio" "exists .backup/.magisk" >/dev/null 2>&1; then
     IB_IS_MAGISK=1;
@@ -211,6 +219,11 @@ for fcand in \
 done;
 
 INIT_BOOT_SIZE=0;
+CUR_IB_RC=1;
+CUR_IB_IS_MAGISK=0;
+CUR_IB_IS_KSU=0;
+CUR_OS_VER="";
+CUR_OS_PATCH="";
 rm -f "$AKHOME/init_boot-cur.img" "$AKHOME/init_boot-src.img" "$AKHOME/init_boot-new.img";
 if [ -z "$INIT_BOOT_BLK" ]; then
   if [ -n "$INIT_BOOT_FILE" ]; then
@@ -227,10 +240,19 @@ else
     abort "Active init_boot dump is empty ($INIT_BOOT_BLK). Aborting...";
   fi;
 
+  _inspect_init_boot "$AKHOME/init_boot-cur.img";
+  CUR_IB_RC=$?;
+  CUR_IB_IS_MAGISK=$IB_IS_MAGISK;
+  CUR_IB_IS_KSU=$IB_IS_KSU;
+  CUR_OS_VER="$IB_OS_VER";
+  CUR_OS_PATCH="$IB_OS_PATCH";
+
   if [ -n "$INIT_BOOT_FILE" ]; then
     ui_print "Priority 1: detected $INIT_BOOT_FILE (source file will NOT be deleted).";
     _inspect_init_boot "$INIT_BOOT_FILE";
     rc=$?;
+    SRC_OS_VER="$IB_OS_VER";
+    SRC_OS_PATCH="$IB_OS_PATCH";
     if [ "$rc" -eq 2 ]; then
       abort "$INIT_BOOT_FILE contains a kernel image (looks like boot.img, not init_boot.img). Aborting...";
     elif [ "$rc" -ne 0 ]; then
@@ -239,18 +261,27 @@ else
     if [ "$IB_IS_MAGISK" -eq 1 ]; then
       abort "$INIT_BOOT_FILE is Magisk-patched and cannot be patched with KernelSU-Next. Please place stock init_boot.img instead. Aborting...";
     fi;
+    if [ "$CUR_IB_RC" -eq 0 ]; then
+      if [ -n "$CUR_OS_PATCH" ] && [ -n "$SRC_OS_PATCH" ] && [ "$SRC_OS_PATCH" != "$CUR_OS_PATCH" ]; then
+        abort "Security patch mismatch: $INIT_BOOT_FILE ($SRC_OS_PATCH) != active init_boot ($CUR_OS_PATCH). Please remove or replace $INIT_BOOT_FILE with stock init_boot.img matching your current ROM. No partitions were modified. Aborting...";
+      fi;
+      if [ -n "$CUR_OS_VER" ] && [ -n "$SRC_OS_VER" ] && [ "$SRC_OS_VER" != "$CUR_OS_VER" ]; then
+        abort "Android OS version mismatch: $INIT_BOOT_FILE ($SRC_OS_VER) != active init_boot ($CUR_OS_VER). Please remove or replace $INIT_BOOT_FILE with stock init_boot.img matching your current ROM. No partitions were modified. Aborting...";
+      fi;
+      if [ -n "$CUR_OS_PATCH" ] && [ -n "$SRC_OS_PATCH" ] && [ -n "$CUR_OS_VER" ] && [ -n "$SRC_OS_VER" ]; then
+        ui_print "Verified $INIT_BOOT_FILE header matches active init_boot (OS ${SRC_OS_VER:-unknown}, patch ${SRC_OS_PATCH:-unknown}).";
+      fi;
+    fi;
     cp -f "$INIT_BOOT_FILE" "$AKHOME/init_boot-src.img" || abort "Failed to copy $INIT_BOOT_FILE. Aborting...";
     INIT_BOOT_MODE="file ($INIT_BOOT_FILE)";
   else
-    _inspect_init_boot "$AKHOME/init_boot-cur.img";
-    rc=$?;
-    if [ "$rc" -ne 0 ]; then
+    if [ "$CUR_IB_RC" -ne 0 ]; then
       ui_print "Warning: could not parse active init_boot; leaving init_boot untouched.";
       INIT_BOOT_MODE="skip-unparseable";
-    elif [ "$IB_IS_MAGISK" -eq 1 ]; then
+    elif [ "$CUR_IB_IS_MAGISK" -eq 1 ]; then
       ui_print "Magisk detected in init_boot; leaving init_boot untouched.";
       INIT_BOOT_MODE="skip-magisk";
-    elif [ "$IB_IS_KSU" -eq 1 ]; then
+    elif [ "$CUR_IB_IS_KSU" -eq 1 ]; then
       ui_print "Existing KernelSU-Next LKM detected in init_boot; will re-patch in place with matched kernelsu.ko.";
       cp -f "$AKHOME/init_boot-cur.img" "$AKHOME/init_boot-src.img" || abort "Failed to stage active init_boot. Aborting...";
       INIT_BOOT_MODE="in-place (existing KernelSU-Next LKM)";
@@ -305,10 +336,18 @@ fi;
 
 # Step 4: Best-effort backup of stock boot image before modifying $BLOCK.
 if [ -n "$BACKUP_DIR" ]; then
+  if [ ! -f "$BACKUP_DIR/boot-stock.img" ]; then
+    if cp -f "$BOOTIMG" "$BACKUP_DIR/boot-stock.img" 2>/dev/null; then
+      chmod 600 "$BACKUP_DIR/boot-stock.img" 2>/dev/null;
+      ui_print "Initial boot backed up to $BACKUP_DIR/boot-stock.img";
+    else
+      rm -f "$BACKUP_DIR/boot-stock.img" 2>/dev/null;
+    fi;
+  fi;
   BACKUP_PATH="$BACKUP_DIR/boot-before.img";
   if cp -f "$BOOTIMG" "$BACKUP_PATH" 2>/dev/null; then
     chmod 600 "$BACKUP_PATH" 2>/dev/null;
-    ui_print "Stock boot backed up to $BACKUP_PATH";
+    ui_print "Previous boot backed up to $BACKUP_PATH";
   else
     rm -f "$BACKUP_PATH" 2>/dev/null;
     ui_print "Warning: failed to write backup to $BACKUP_PATH (continuing)";
@@ -355,6 +394,14 @@ flash_generic system_dlkm;
 if [ -s "$AKHOME/init_boot-new.img" ]; then
   INIT_BOOT_BACKUP="";
   if [ -n "$BACKUP_DIR" ]; then
+    if [ "$CUR_IB_RC" -eq 0 ] && [ "$CUR_IB_IS_KSU" -eq 0 ] && [ "$CUR_IB_IS_MAGISK" -eq 0 ] && [ ! -f "$BACKUP_DIR/init_boot-stock.img" ]; then
+      if cp -f "$AKHOME/init_boot-cur.img" "$BACKUP_DIR/init_boot-stock.img" 2>/dev/null; then
+        chmod 600 "$BACKUP_DIR/init_boot-stock.img" 2>/dev/null;
+        ui_print "Initial stock init_boot backed up to $BACKUP_DIR/init_boot-stock.img";
+      else
+        rm -f "$BACKUP_DIR/init_boot-stock.img" 2>/dev/null;
+      fi;
+    fi;
     INIT_BOOT_BACKUP="$BACKUP_DIR/init_boot-before.img";
     if cp -f "$AKHOME/init_boot-cur.img" "$INIT_BOOT_BACKUP" 2>/dev/null; then
       chmod 600 "$INIT_BOOT_BACKUP" 2>/dev/null;

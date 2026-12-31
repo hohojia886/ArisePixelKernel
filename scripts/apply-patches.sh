@@ -40,11 +40,22 @@ if ! git -C "$REPO_DIR" config user.email >/dev/null 2>&1; then
   git -C "$REPO_DIR" config user.email "builder@localhost"
 fi
 
+_ci_error() {
+  local msg="$*"
+  msg="${msg//$'\r'/}"
+  msg="${msg//%/%25}"
+  msg="${msg//$'\n'/%0A}"
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "::error::${msg}"
+  fi
+  echo "ERROR: $*" >&2
+}
+
 echo "Applying ${#PATCHES[@]} patches to $REPO_DIR ..."
 for patch in "${PATCHES[@]}"; do
   echo "  -> $(basename "$patch")"
   if ! git -C "$REPO_DIR" am --3way "$patch"; then
-    echo "ERROR: Failed to apply patch: $patch" >&2
+    _ci_error "Failed to apply patch: $(basename "$patch") in $REPO_DIR"
     git -C "$REPO_DIR" am --abort || true
     exit 1
   fi
@@ -55,8 +66,7 @@ done
 # would falsely report dirty after applying patches/pixel.
 DIRTY="$(git -C "$REPO_DIR" status --porcelain --ignore-submodules=all)"
 if [ -n "$DIRTY" ]; then
-  echo "ERROR: Working tree dirty after applying patches:" >&2
-  echo "$DIRTY" >&2
+  _ci_error "Working tree dirty after applying patches in $REPO_DIR: $DIRTY"
   exit 1
 fi
 

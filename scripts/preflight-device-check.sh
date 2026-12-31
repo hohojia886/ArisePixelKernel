@@ -130,7 +130,7 @@ if "${ADB[@]}" shell 'su -c id' >/dev/null 2>&1; then
   echo "--- Partition sizes (read-only via su) ---"
   "${ADB[@]}" shell 'su -c '\''
     SLOT="$(getprop ro.boot.slot_suffix)"
-    for part in boot dtbo vendor_kernel_boot vbmeta vbmeta_system vbmeta_vendor; do
+    for part in boot init_boot dtbo vendor_kernel_boot vbmeta vbmeta_system vbmeta_vendor; do
       p="/dev/block/by-name/${part}${SLOT}"
       [ -e "$p" ] && printf "%-26s %s bytes\n" "$part$SLOT" "$(blockdev --getsize64 "$p" 2>/dev/null)"
     done
