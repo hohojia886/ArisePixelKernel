@@ -1016,7 +1016,7 @@ def verify_power_pack_and_kmi(kernel_tree: str, dist_dir: str | None) -> None:
         ),
         (
             "private/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c",
-            ["lower_freq"],
+            ["CPUFREQ_RELATION_H", "mult_frac(100, raw_freq - h_freq,"],
             [],
         ),
     ]
